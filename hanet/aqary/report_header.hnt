@@ -110,6 +110,20 @@ if ($allprevilage && isset($_SESSION)) {
 	<link rel="stylesheet" href="<?= $urlh ?>/css/fontawesome-free-6.7.2-web/css/all.min.css">
 	<script src="<?= $urlh ?>/js/jquery-3.7.1.min.js"></script>
 	<script src="<?= $urlh ?>/js/jquery-ui-1.10.4.custom.min.js" ></script>
+	<script>
+	// jQuery UI 1.10 positions dialogs with $(window).offset(); jQuery 3 throws
+	// "getClientRects is not a function" for window/document. Answer 0,0 for them like jQuery 1.x did.
+	(function($) {
+		var origOffset = $.fn.offset;
+		$.fn.offset = function(options) {
+			var el = this[0];
+			if (!arguments.length && el && (el === el.window || el.nodeType === 9)) {
+				return { top: 0, left: 0 };
+			}
+			return origOffset.apply(this, arguments);
+		};
+	})(jQuery);
+	</script>
  	<script src="<?= $urlh ?>/js/home-common.js"></script>
 	 
 
@@ -498,6 +512,7 @@ if ($allprevilage && isset($_SESSION)) {
 			var ico = "width:22px;text-align:center;";
 			var html =
 				"<div style='display:flex;flex-direction:column;gap:10px;'>" +
+					"<button type='button' class='button uifont16 sharemenu-imgbtn' onclick='shareDownloadImages(this);' style='" + btn + "'><i class='fas fa-images' style='" + ico + "color:#8b5cf6;'></i> تنزيل كصور (صفحة لكل صورة)</button>" +
 					"<button type='button' class='button uifont16' onclick='shareOpenInTab();' style='" + btn + "'><i class='fas fa-external-link-alt' style='" + ico + "color:#06b6d4;'></i> فتح التقرير في تبويب جديد</button>" +
 					"<button type='button' class='button uifont16' onclick='downloadReportHtml();' style='" + btn + "'><i class='fas fa-download' style='" + ico + "color:#3b82f6;'></i> تنزيل ملف HTML</button>" +
 					"<button type='button' class='button uifont16 sharemenu-copybtn' onclick='shareCopyContent();' style='" + btn + "'><i class='fas fa-copy' style='" + ico + "color:#10b981;'></i> نسخ محتوى التقرير</button>" +
@@ -507,29 +522,171 @@ if ($allprevilage && isset($_SESSION)) {
 			alert(html);
 		}
 
+		// ============================================================
+		// مشاركة التقرير كملف PDF / Share the report as the client-side PDF
+		// Same file as the PDF button (letterhead + footer on every page, js/report-pdf.js).
+		// Phones (HTTPS): native share sheet with the PDF attached. Elsewhere: a small window
+		// with open / download / the older options. Native share needs HTTPS (or localhost).
+		// ============================================================
+		var __sharePdf = null;   // {blob, url, name, pages, issues}
+
+		// js/report-pdf.js: the client-side PDF (PDF button and sharing)
+		function loadReportPdf() {
+			if (window.ReportPdf) return Promise.resolve(window.ReportPdf);
+			return new Promise(function(resolve, reject) {
+				var s = document.createElement('script');
+				s.src = '<?= $urlh ?>/js/report-pdf.js?v=8';
+				s.onload = function() { window.ReportPdf ? resolve(window.ReportPdf) : reject(new Error('report-pdf')); };
+				s.onerror = reject;
+				document.head.appendChild(s);
+			});
+		}
+
+		// "تنزيل كصور": the same A4 pages as the PDF (letterhead + footer + page number), one PNG each
+		function shareDownloadImages(btnEl) {
+			var $b = $(btnEl);
+			if ($b.data('busy')) return;
+			$b.data('busy', 1);
+			var label = $b.html();
+			$b.html("<i class='fas fa-spinner fa-spin'></i> جاري تجهيز الصور...");
+			var title = <?= json_encode(isset($sc_title) ? (string)$sc_title : '', JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?> || buildReportHtml().title;
+			loadReportPdf().then(function() {
+				return ReportPdf.generate({ title: title, format: 'images' });
+			}).then(function(result) {
+				result.images.forEach(function(img, i) {
+					setTimeout(function() {
+						var a = document.createElement('a');
+						a.href = img.url; a.download = img.name;
+						document.body.appendChild(a); a.click(); document.body.removeChild(a);
+					}, i * 400);   // browsers allow several downloads when spaced out
+				});
+				$b.html("<i class='fas fa-check'></i> تم تنزيل " + result.images.length + (result.images.length > 1 ? ' صور' : ' صورة'));
+				ReportPdf.reportIssues(result.issues);
+			}).catch(function(err) {
+				console.error('Share images:', err);
+				$b.html("<i class='fas fa-times'></i> تعذر تجهيز الصور");
+			}).finally(function() {
+				$b.data('busy', 0);
+				setTimeout(function() { if (!$b.data('busy')) $b.html(label); }, 4000);
+			});
+		}
+
+		function sharePdfOpen() {
+			if (__sharePdf) window.open(__sharePdf.url, '_blank');
+		}
+
+		function sharePdfDownload() {
+			if (!__sharePdf) return;
+			var a = document.createElement('a');
+			a.href = __sharePdf.url; a.download = __sharePdf.name;
+			document.body.appendChild(a); a.click(); document.body.removeChild(a);
+		}
+
+		// Window shown when the native share sheet is not available
+		function sharePdfMenu() {
+			var f = __sharePdf;
+			var btn = "display:flex;align-items:center;gap:10px;justify-content:flex-start;width:100%;text-align:right;";
+			var ico = "width:22px;text-align:center;";
+			var esc = function(s) { return $('<div>').text(s).html(); };
+			var notes = (f.issues || []).filter(function(v, i, a) { return a.indexOf(v) === i; });
+			var html =
+				"<div style='display:flex;flex-direction:column;gap:10px;min-width:0;max-width:100%;'>" +
+					"<div style='display:flex;align-items:center;gap:10px;justify-content:center;'>" +
+						"<i class='fas fa-file-pdf' style='font-size:34px;color:#c0392b;'></i>" +
+						"<div style='text-align:right;'><div style='font-weight:700;'>" + esc(f.name) + "</div>" +
+						"<div style='font-size:12px;color:#5f6b77;'>" + f.pages + (f.pages > 1 ? ' صفحات' : ' صفحة') + " — " + Math.max(1, Math.round(f.blob.size / 1024)) + " KB</div></div>" +
+					"</div>" +
+					(notes.length ? "<div style='font-size:12px;color:#8a3b00;background:#fff1e6;border-radius:6px;padding:6px 8px;text-align:right;'><i class='fas fa-exclamation-triangle'></i> " +
+						notes.slice(0, 5).map(esc).join('<br>') + "</div>" : '') +
+					"<button type='button' class='button uifont16' onclick='sharePdfOpen();' style='" + btn + "'><i class='fas fa-external-link-alt' style='" + ico + "color:#06b6d4;'></i> فتح الملف (للطباعة أو الحفظ)</button>" +
+					"<button type='button' class='button uifont16' onclick='sharePdfDownload();' style='" + btn + "'><i class='fas fa-download' style='" + ico + "color:#3b82f6;'></i> تنزيل الملف ثم إرفاقه في واتساب أو البريد</button>" +
+					"<button type='button' class='button uifont16' onclick='shareDesktopMenu();' style='" + btn + "'><i class='fas fa-ellipsis-h' style='" + ico + "color:#6b7785;'></i> خيارات أخرى (صور / HTML / بريد)</button>" +
+				"</div>";
+			alert(html);
+			// Title + width with plain CSS (the old jQuery UI position code is not used here)
+			setTimeout(function() {
+				var $d = $('.c-alert-dialog').last().closest('.ui-dialog');
+				var w = Math.min(480, window.innerWidth - 20);
+				$d.css({ width: w + 'px', left: Math.max(10, (window.innerWidth - w) / 2) + 'px' });
+				$d.find('.ui-dialog-title').text('مشاركة التقرير كملف PDF');
+			}, 0);
+		}
+
+		// PDF جديد: client-side PDF with letterhead + footer on every page (js/report-pdf.js).
+		// Separate from the old wkhtmltopdf button (.pdfbtn) until it replaces it.
+		$(function() {
+			$(".pdf2btn").on("click", function(event) {
+				event.preventDefault();
+				var $btn = $(this);
+				if ($btn.data('busy')) return;
+				$btn.data('busy', 1);
+				var label = $btn.html();
+				$btn.html("<i class='fas fa-spinner fa-spin'></i> جاري إنشاء PDF...");
+				var title = <?= json_encode(isset($sc_title) ? (string)$sc_title : '', JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?> || document.title;
+				// Plain http: open the viewer tab now, inside the click (popup blockers), and show the
+				// PDF there when ready. Chrome warns about file downloads over http.
+				var viewer = null;
+				if (!window.isSecureContext && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) {
+					viewer = window.open('', '_blank');
+					if (viewer) {
+						viewer.document.write('<html dir="rtl"><head><meta charset="utf-8"><title>PDF</title></head>' +
+							'<body style="font-family:Tahoma,Arial;display:flex;align-items:center;justify-content:center;height:90vh;color:#1f4e5f">جاري إنشاء ملف PDF...</body></html>');
+					}
+				}
+				loadReportPdf().then(function() {
+					return ReportPdf.generate({ title: title });
+				}).then(function(result) {
+					return ReportPdf.deliver(result, viewer).then(function() {
+						ReportPdf.reportIssues(result.issues);   // file made; tell the user what was skipped
+					});
+				}).catch(function(err) {
+					console.error('Report PDF:', err);
+					if (viewer && !viewer.closed) viewer.close();
+					// Fall back to the old server PDF (hidden .pdfbtn, handler still active)
+					alert('تعذر إنشاء ملف PDF في المتصفح، جاري إنشاؤه بالطريقة القديمة...');
+					$('.pdfbtn').first().trigger('click');
+				}).finally(function() {
+					$btn.html(label).data('busy', 0);
+				});
+			});
+		});
+
 		$(function() {
 			$(".sharebtn").on("click", function(event) {
 				event.preventDefault();
-				var report = buildReportHtml();
-				__shareReport = report;
-				var file = new File([report.html], reportFileName(report), { type: 'text/html' });
+				var $btn = $(this);
+				if ($btn.data('busy')) return;
+				$btn.data('busy', 1);
+				var label = $btn.html();
+				$btn.html("<i class='fas fa-spinner fa-spin'></i> جاري تجهيز الملف...");
+				__shareReport = buildReportHtml();
+				if (__sharePdf) URL.revokeObjectURL(__sharePdf.url);
+				__sharePdf = null;
+				var title = <?= json_encode(isset($sc_title) ? (string)$sc_title : '', JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?> || __shareReport.title;
 
-				// مشاركة الملف عبر نافذة المشاركة الأصلية (الجوال/المتصفحات الداعمة لمشاركة الملفات)
-				if (navigator.canShare && navigator.canShare({ files: [file] })) {
-					navigator.share({
-						files: [file],
-						title: report.title,
-						text: report.title
-					}).catch(function(err) {
-						// تجاهل إلغاء المستخدم، واعرض القائمة لأي خطأ آخر
-						if (err && err.name === 'AbortError') return;
-						shareDesktopMenu();
-					});
-					return;
-				}
-
-				// سطح المكتب / HTTP: اعرض قائمة المشاركة بدل التنزيل التلقائي
-				shareDesktopMenu();
+				loadReportPdf().then(function() {
+					return ReportPdf.generate({ title: title });
+				}).then(function(result) {
+					var blob = result.pdf.output('blob');
+					__sharePdf = { blob: blob, url: URL.createObjectURL(blob), name: result.name, pages: result.pages, issues: result.issues };
+					var file = new File([blob], result.name, { type: 'application/pdf' });
+					// Phones / browsers that can share files: native share sheet with the PDF
+					if (navigator.canShare && navigator.canShare({ files: [file] })) {
+						return navigator.share({ files: [file], title: title }).then(function() {
+							ReportPdf.reportIssues(result.issues);
+						}).catch(function(err) {
+							if (err && err.name === 'AbortError') return;
+							sharePdfMenu();
+						});
+					}
+					sharePdfMenu();
+				}).catch(function(err) {
+					console.error('Share PDF:', err);
+					// PDF could not be made: fall back to the previous share options
+					shareDesktopMenu();
+				}).finally(function() {
+					$btn.html(label).data('busy', 0);
+				});
 			});
 		});
 
@@ -1190,12 +1347,27 @@ if (!isset($passcode)) {
 
 
 
-				<button type="button" class='button uifont16' onclick="$('#allnearplace,#map_canvas').toggle('slow');" title="إزالة الخريطة">
+				<!-- Map buttons: shown only when the report has a map / nearby places (see script below) -->
+				<button type="button" class='button uifont16 rpt-mapbtn' data-needs="#map_canvas" onclick="$('#allnearplace,#map_canvas').toggle('slow');" title="إزالة الخريطة">
 					<i class="fas fa-map-marked-alt"></i> إزالة الخريطة
 				</button>
-				<button type="button" class='button uifont16' onclick="$('#allnearplace').toggle('slow');" title="إزالة الاماكن">
+				<button type="button" class='button uifont16 rpt-mapbtn' data-needs="#allnearplace" onclick="$('#allnearplace').toggle('slow');" title="إزالة الاماكن">
 					<i class="fas fa-map-marker-alt"></i> إزالة الاماكن
 				</button>
+				<style>#cccfixeddiv .rpt-mapbtn.rpt-hidden { display: none !important; }</style>
+				<script>
+				// Hide the map buttons on reports without a map / places list. Checked when the page is
+				// ready and again after it fully loads (a map may be added by a script).
+				(function() {
+					function syncMapButtons() {
+						document.querySelectorAll('.rpt-mapbtn').forEach(function(b) {
+							b.classList.toggle('rpt-hidden', !document.querySelector(b.getAttribute('data-needs')));
+						});
+					}
+					document.addEventListener('DOMContentLoaded', syncMapButtons);
+					window.addEventListener('load', syncMapButtons);
+				})();
+				</script>
 
 				<button type="button" class='button uifont16' onclick="openInWord();" title="فتح التقرير التالي فى برنامج ميكروسوفت ورد">
 					<i class="fas fa-file-word"></i> وورد
@@ -1214,7 +1386,14 @@ if (!isset($passcode)) {
 					<i class="fas fa-envelope"></i>  ارسال  
 				</button>
 
-				<button type="button" class='button pdfbtn uifont16' reportpath="<?= $_SERVER['REQUEST_URI']; ?>" title='تصدير المستند الي صيغة بي دي اف'>
+				<!-- Old server PDF (wkhtmltopdf): hidden, replaced by the browser PDF below. Its handler is kept
+				     (the new PDF falls back to it if the browser cannot make the file). -->
+				<style>#cccfixeddiv .pdfbtn, .pdfbtn.pdf-legacy { display: none !important; }</style>
+				<button type="button" class='button pdfbtn pdf-legacy uifont16' reportpath="<?= $_SERVER['REQUEST_URI']; ?>" title='تصدير المستند الي صيغة بي دي اف (الطريقة القديمة)'>
+					<i class="fas fa-file-pdf"></i> PDF
+				</button>
+
+				<button type="button" class='button pdf2btn uifont16' title='تصدير المستند الي صيغة بي دي اف (الترويسة والتذييل في كل صفحة)'>
 					<i class="fas fa-file-pdf"></i> PDF
 				</button>
 

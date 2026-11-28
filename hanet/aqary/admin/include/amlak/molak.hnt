@@ -1,0 +1,237 @@
+<?php
+// Set page variables
+$sc_title = "عرض بيانات الملاك";
+$sc_id = "38";
+
+// Extract POST variables early
+extract($_REQUEST);
+
+// Check if this is an AJAX form submission
+$is_ajax_request = isset($_POST['ajax_submit']) && $_POST['ajax_submit'] == '1';
+
+// Only include headers if NOT an AJAX request
+if (!$is_ajax_request) {
+    include_once "../../../nocash.hnt";
+    include_once "../../../header.hnt";
+} else {
+    // Always include authentication and database
+    include_once "../../../reqloginajax.hnt";
+}
+
+// Include helpers
+require_once '../arabicTools.class.hnt';
+?>
+
+<?php if (!$is_ajax_request) {
+    $esc = function ($value) { return htmlspecialchars(trim((string)$value), ENT_QUOTES, 'UTF-8'); };
+
+    // One query: each property with its unit counts
+    $sql = "SELECT a.idaqar, a.aqarname, a.aqaraddress, a.ownername, a.mobile, a.phone, a.owneraddress,
+                   COUNT(d.idsubaqar) AS units,
+                   SUM(CASE WHEN d.idsubaqar IS NOT NULL AND (d.mostagerid = 0 OR d.mostagerid IS NULL) THEN 1 ELSE 0 END) AS vacant
+            FROM amlak a
+            LEFT JOIN amlakdetails d ON d.idaqar = a.idaqar
+            GROUP BY a.idaqar
+            ORDER BY BINARY a.ownername, a.idaqar";
+    $result = mysql_query($sql, $link);
+    $rows = array();
+    $owners = array();
+    $withVacant = 0;
+    $totalUnits = 0;
+    $totalVacant = 0;
+    while ($result && ($row = mysql_fetch_array($result))) {
+        $rows[] = $row;
+        $owners[trim((string)$row['ownername'])] = true;
+        $totalUnits += intval($row['units']);
+        $totalVacant += intval($row['vacant']);
+        if (intval($row['vacant']) > 0) $withVacant++;
+    }
+    $canEdit = "policy_" . $sc_id . "_edits";
+?>
+
+<style>
+.ml-page { --brand: #1f4e5f; --brand-dark: #163a47; }
+.ml-head { background: var(--brand); color: #fff; border-radius: 8px; padding: .85rem 1.1rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+.ml-head h4 { margin: 0; font-size: 1.25rem; font-weight: 700; }
+.ml-head p { margin: .15rem 0 0; font-size: .85rem; opacity: .8; }
+.ml-head .btn-light { color: var(--brand); font-weight: 600; }
+.ml-stat { background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: .8rem 1rem; display: flex; align-items: center; gap: .8rem; height: 100%; }
+.ml-stat .ic { width: 42px; height: 42px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 1.2rem; flex: 0 0 42px; }
+.ml-stat .lbl { font-size: .8rem; color: #5f6b77; font-weight: 600; }
+.ml-stat .val { font-size: 1.4rem; font-weight: 700; color: #1f2d3a; line-height: 1.2; }
+.ml-card { background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; }
+.ml-toolbar { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; padding: .7rem 1rem; border-bottom: 1px solid #edf0f2; background: #fafbfc; border-radius: 8px 8px 0 0; }
+.ml-toolbar .ml-search { flex: 1 1 260px; max-width: 420px; }
+.ml-toolbar .form-control, .ml-toolbar .btn { height: 38px; }
+.ml-toolbar .btn { display: inline-flex; align-items: center; padding-top: 0; padding-bottom: 0; }
+.ml-toolbar .btn-check:checked + .btn-outline-secondary { background: var(--brand); border-color: var(--brand); color: #fff; }
+.ml-toolbar .info { margin-inline-start: auto; font-size: .85rem; color: #5f6b77; }
+.ml-table { margin: 0; }
+.ml-table thead th { background: #f4f6f8; color: #3b4652; font-size: .82rem; font-weight: 700; white-space: nowrap; border-bottom: 1px solid #dfe3e8; position: sticky; top: 0; z-index: 1; }
+.ml-table td, .ml-table th { vertical-align: middle; text-align: right; padding: .55rem .75rem; }
+.ml-table td { font-size: .88rem; color: #2b3640; }
+.ml-table .owner { font-weight: 700; color: #1f2d3a; }
+.ml-table .sub { font-size: .78rem; color: #8a96a3; }
+.ml-table .tel { direction: ltr; unicode-bidi: embed; white-space: nowrap; color: #1f2d3a; text-decoration: none; }
+.ml-table .tel:hover { color: var(--brand); text-decoration: underline; }
+.ml-table .muted { color: #b0b8c1; }
+.ml-units { white-space: nowrap; }
+.ml-units .bar { height: 6px; border-radius: 3px; background: #edf0f2; overflow: hidden; width: 90px; margin-top: .25rem; }
+.ml-units .bar span { display: block; height: 100%; background: #1e7e34; }
+.ml-badge { display: inline-flex; align-items: center; gap: .3rem; border-radius: 20px; padding: .2rem .65rem; font-size: .78rem; font-weight: 700; white-space: nowrap; }
+.ml-badge.full { background: #e2f3e6; color: #1e7e34; }
+.ml-badge.vacant { background: #fdf3d6; color: #9a6b00; }
+.ml-badge.none { background: #edf0f2; color: #5f6b77; }
+.btn-brand { background: var(--brand); border-color: var(--brand); color: #fff; }
+.btn-brand:hover, .btn-brand:focus { background: var(--brand-dark); border-color: var(--brand-dark); color: #fff; }
+.ml-empty { text-align: center; color: #8a96a3; padding: 2.5rem 1rem; }
+.ml-empty i { font-size: 2.2rem; opacity: .4; display: block; margin-bottom: .3rem; }
+@media print { .ml-toolbar, .ml-actions, .ml-head .btn { display: none !important; } }
+</style>
+
+<div class="container-fluid py-3 ml-page">
+    <div class="ml-head mb-3">
+        <div>
+            <h4><i class="bi bi-person-vcard me-2"></i><?= $sc_title ?></h4>
+            <p>الملاك والعقارات المسجلة لديهم مع حالة الوحدات</p>
+        </div>
+        <a href="addamlak.hnt" class="btn btn-light btn-sm policy_<?= $sc_id ?>_adds"><i class="bi bi-plus-circle me-1"></i>إضافة عقار ومالك</a>
+    </div>
+
+    <!-- Statistics -->
+    <div class="row g-3 mb-3">
+        <?php foreach (array(
+            array('عدد الملاك', count($owners), 'bi-people', '#1f4e5f', '#e3edf0'),
+            array('عدد العقارات', count($rows), 'bi-buildings', '#0e7490', '#e0f2f6'),
+            array('عقارات بها شواغر', $withVacant, 'bi-exclamation-circle', '#9a6b00', '#fdf3d6'),
+            array('الوحدات الشاغرة', $totalVacant . ' من ' . $totalUnits, 'bi-door-open', '#1e7e34', '#e2f3e6'),
+        ) as $s) { ?>
+        <div class="col-6 col-lg-3">
+            <div class="ml-stat">
+                <div class="ic" style="background: <?= $s[4] ?>; color: <?= $s[3] ?>;"><i class="bi <?= $s[2] ?>"></i></div>
+                <div>
+                    <div class="lbl"><?= $s[0] ?></div>
+                    <div class="val"><?= $s[1] ?></div>
+                </div>
+            </div>
+        </div>
+        <?php } ?>
+    </div>
+
+    <div class="ml-card">
+        <div class="ml-toolbar">
+            <input type="search" class="form-control ml-search" id="mlSearch" placeholder="ابحث باسم المالك أو العقار أو الجوال...">
+            <div class="btn-group" role="group" aria-label="الحالة">
+                <input type="radio" class="btn-check" name="mlFilter" id="mlAll" value="all" checked>
+                <label class="btn btn-outline-secondary" for="mlAll">الكل</label>
+                <input type="radio" class="btn-check" name="mlFilter" id="mlVacant" value="vacant">
+                <label class="btn btn-outline-secondary" for="mlVacant">بها شواغر</label>
+                <input type="radio" class="btn-check" name="mlFilter" id="mlFull" value="full">
+                <label class="btn btn-outline-secondary" for="mlFull">مؤجرة بالكامل</label>
+            </div>
+            <span class="info" id="mlInfo"><?= count($rows) ?> عقار</span>
+        </div>
+
+        <?php if (!$rows) { ?>
+            <div class="ml-empty">
+                <i class="bi bi-person-x"></i>
+                لا توجد ملاك مسجلة في النظام
+            </div>
+        <?php } else { ?>
+        <div class="table-responsive">
+            <table class="table table-hover ml-table">
+                <thead>
+                    <tr>
+                        <th style="width: 50px;">#</th>
+                        <th>المالك</th>
+                        <th>العقار</th>
+                        <th>الجوال</th>
+                        <th>الثابت</th>
+                        <th>العنوان</th>
+                        <th>الوحدات</th>
+                        <th>الحالة</th>
+                        <th class="ml-actions" style="width: 70px;"></th>
+                    </tr>
+                </thead>
+                <tbody id="mlRows">
+                    <?php $n = 0; foreach ($rows as $row) {
+                        $n++;
+                        $units = intval($row['units']);
+                        $vacant = intval($row['vacant']);
+                        $rented = $units - $vacant;
+                        if ($units === 0) { $state = 'none'; $label = 'لا توجد وحدات'; $icon = 'bi-dash-circle'; }
+                        elseif ($vacant > 0) { $state = 'vacant'; $label = 'به شواغر'; $icon = 'bi-exclamation-circle'; }
+                        else { $state = 'full'; $label = 'مؤجر بالكامل'; $icon = 'bi-check-circle'; }
+                        $mobile = trim((string)$row['mobile']);
+                        $phone = trim((string)$row['phone']);
+                        $search = mb_strtolower(implode(' ', array($row['ownername'], $row['aqarname'], $mobile, $phone, $row['owneraddress'], $row['aqaraddress'])));
+                    ?>
+                    <tr data-state="<?= $state ?>" data-search="<?= $esc($search) ?>">
+                        <td class="text-muted"><?= $n ?></td>
+                        <td class="owner"><?= $esc($row['ownername']) ?: '<span class="muted">—</span>' ?></td>
+                        <td>
+                            <?= $esc($row['aqarname']) ?: '<span class="muted">—</span>' ?>
+                            <?php if (trim((string)$row['aqaraddress']) !== '') { ?><div class="sub"><i class="bi bi-geo-alt me-1"></i><?= $esc($row['aqaraddress']) ?></div><?php } ?>
+                        </td>
+                        <td><?= $mobile !== '' ? '<a class="tel" href="tel:' . $esc($mobile) . '">' . $esc($mobile) . '</a>' : '<span class="muted">—</span>' ?></td>
+                        <td><?= $phone !== '' ? '<a class="tel" href="tel:' . $esc($phone) . '">' . $esc($phone) . '</a>' : '<span class="muted">—</span>' ?></td>
+                        <td><?= $esc($row['owneraddress']) ?: '<span class="muted">—</span>' ?></td>
+                        <td class="ml-units">
+                            <?php if ($units) { ?>
+                                <span><b><?= $rented ?></b> مؤجرة من <?= $units ?></span>
+                                <div class="bar"><span style="width: <?= round($rented * 100 / $units) ?>%"></span></div>
+                            <?php } else { ?><span class="muted">—</span><?php } ?>
+                        </td>
+                        <td><span class="ml-badge <?= $state ?>"><i class="bi <?= $icon ?>"></i><?= $label ?><?= $vacant > 0 ? ' (' . $vacant . ')' : '' ?></span></td>
+                        <td class="ml-actions">
+                            <a href="addamlak.hnt?idaqar=<?= intval($row['idaqar']) ?>" class="btn btn-sm btn-outline-secondary <?= $canEdit ?>" title="تعديل البيانات"><i class="bi bi-pencil-square"></i></a>
+                        </td>
+                    </tr>
+                    <?php } ?>
+                </tbody>
+            </table>
+        </div>
+        <div class="ml-empty d-none" id="mlNoMatch">
+            <i class="bi bi-search"></i>
+            لا توجد نتائج مطابقة
+        </div>
+        <?php } ?>
+    </div>
+</div>
+
+<script>
+(function () {
+    const search = document.getElementById('mlSearch');
+    if (!search) return;
+    const rows = Array.from(document.querySelectorAll('#mlRows tr'));
+    const info = document.getElementById('mlInfo');
+    const noMatch = document.getElementById('mlNoMatch');
+    const total = rows.length;
+    // Arabic-tolerant: ignore hamza/ta-marbuta/alef-maqsura differences and Arabic-Indic digits
+    const norm = s => (s || '').toLowerCase()
+        .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+        .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+    rows.forEach(r => { r._s = norm(r.dataset.search); });
+    function apply() {
+        const q = norm(search.value.trim());
+        const f = document.querySelector('input[name="mlFilter"]:checked').value;
+        let shown = 0;
+        rows.forEach(r => {
+            const ok = (!q || r._s.indexOf(q) !== -1) && (f === 'all' || r.dataset.state === f);
+            r.classList.toggle('d-none', !ok);
+            if (ok) shown++;
+        });
+        info.textContent = shown === total ? total + ' عقار' : shown + ' من ' + total + ' عقار';
+        noMatch.classList.toggle('d-none', shown > 0);
+    }
+    search.addEventListener('input', apply);
+    document.querySelectorAll('input[name="mlFilter"]').forEach(r => r.addEventListener('change', apply));
+})();
+</script>
+
+<?php
+}
+
+// Close connection
+require_once('../../../foter.hnt');
+?>

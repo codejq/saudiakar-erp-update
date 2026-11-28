@@ -1,0 +1,589 @@
+<?php
+/**
+ * Paid VAT Reports
+ * Track and manage VAT payments to the General Authority of Zakat and Tax
+ */
+
+$sc_title = "تقارير الضرائب المدفوعة";
+$sc_id = "136";
+
+include_once "../../../nocash.hnt";
+
+$_SERVER['HTTP_REFERER'] = "index.hnt";
+
+include_once "../../../header.hnt";
+require '../arabicTools.class.hnt';
+require '../uCal.class.hnt';
+$dcal = new uCal;
+
+// Initialize date range
+$startfrom = time() - (90 * 86400); // Last 90 days
+$enddate = time();
+
+if (!$hnt_dll && $hnt_supper_dll != 5) {
+    $dateo = $dcal->g2u(date("d", $startfrom), date("m", $startfrom), date("Y", $startfrom));
+    $daxx[3] = $dateo['day'];
+    $daxx[4] = $dateo['month'];
+    $daxx[5] = $dateo['year'];
+    $dateo = $dcal->g2u(date("d", $enddate), date("m", $enddate), date("Y", $enddate));
+    $dax2[3] = $dateo['day'];
+    $dax2[4] = $dateo['month'];
+    $dax2[5] = $dateo['year'];
+} else {
+    $daxx[3] = date("d", $startfrom);
+    $daxx[4] = date("m", $startfrom);
+    $daxx[5] = date("Y", $startfrom);
+    $dax2[3] = date("d", $enddate);
+    $dax2[4] = date("m", $enddate);
+    $dax2[5] = date("Y", $enddate);
+}
+
+// Handle user-provided date range
+if (isset($_REQUEST['dd']) && $_REQUEST['dd']) {
+    $daxx[3] = $_REQUEST['dd'];
+    $daxx[4] = $_REQUEST['mm'];
+    $daxx[5] = $_REQUEST['yy'];
+    $dax2[3] = $_REQUEST['dd2'];
+    $dax2[4] = $_REQUEST['mm2'];
+    $dax2[5] = $_REQUEST['yy2'];
+
+    if (($_REQUEST['yy'] < 1900) and ($_REQUEST['yy'] > 1400)) {
+        $dateo = $dcal->u2g($_REQUEST['dd'], $_REQUEST['mm'], $_REQUEST['yy']);
+        $_REQUEST['dd'] = $dateo['day'];
+        $_REQUEST['mm'] = $dateo['month'];
+        $_REQUEST['yy'] = $dateo['year'];
+        $dateo = $dcal->u2g($_REQUEST['dd2'], $_REQUEST['mm2'], $_REQUEST['yy2']);
+        $_REQUEST['dd2'] = $dateo['day'];
+        $_REQUEST['mm2'] = $dateo['month'];
+        $_REQUEST['yy2'] = $dateo['year'];
+    }
+
+    $startfromx = mktime(0, 0, 0, $_REQUEST['mm'], $_REQUEST['dd'], $_REQUEST['yy']);
+    $enddatex = mktime(0, 0, 0, $_REQUEST['mm2'], $_REQUEST['dd2'], $_REQUEST['yy2']);
+} else {
+    $startfromx = $startfrom;
+    $enddatex = $enddate;
+}
+
+// Calculate VAT statistics
+$total_collected_sql = "SELECT SUM(commesion_vat + depositeamount_vat) as total
+                        FROM sanad
+                        WHERE (commesion_vat > 0 OR depositeamount_vat > 0)
+                        AND sanaddate >= {$startfromx}
+                        AND sanaddate <= {$enddatex}";
+$total_collected_result = mysql_query($total_collected_sql, $link);
+$total_collected_row = mysql_fetch_array($total_collected_result);
+$total_collected = floatval($total_collected_row['total'] ?? 0);
+
+// For demonstration - in real implementation, this would come from a payments table
+$total_paid = 0; // Placeholder
+$pending_payment = $total_collected - $total_paid;
+?>
+
+<style>
+/* UI refresh (visual only) */
+.ui-page { --brand: #1f4e5f; --brand-dark: #163a47; }
+.ui-page .card { border: 1px solid #dfe3e8 !important; border-radius: 8px; box-shadow: none !important; }
+.ui-page .card-header.ui-head { background: var(--brand) !important; color: #fff !important; border: 0; border-radius: 8px 8px 0 0; padding: .8rem 1.1rem; }
+.ui-page .card-header.ui-head h4, .ui-page .card-header.ui-head h5 { font-size: 1.2rem; font-weight: 700; color: #fff; }
+.ui-page .card-header.ui-card-head { background: #fff !important; color: #1f2d3a !important; border-bottom: 1px solid #edf0f2; padding: .65rem 1rem; border-radius: 8px 8px 0 0; }
+.ui-page .card-header.ui-card-head h4, .ui-page .card-header.ui-card-head h5, .ui-page .card-header.ui-card-head h6 { color: #1f2d3a !important; font-weight: 700; font-size: .98rem; margin: 0; }
+.ui-page .card-header.ui-card-head i { color: var(--brand); }
+.ui-page .section-header { background: transparent !important; color: #1f2d3a !important; border-bottom: 2px solid #e3edf0; border-radius: 0 !important; padding: 0 0 .45rem !important; font-size: .98rem !important; box-shadow: none !important; }
+.ui-page .section-header i { color: var(--brand); }
+.ui-page .form-label { font-size: .82rem; font-weight: 600; color: #4a5866; }
+.ui-page .table thead th { background: #f4f6f8; color: #3b4652; font-size: .8rem; font-weight: 700; white-space: nowrap; border-bottom: 1px solid #dfe3e8; }
+.ui-page .btn-primary { background: var(--brand); border-color: var(--brand); }
+.ui-page .btn-primary:hover, .ui-page .btn-primary:focus { background: var(--brand-dark); border-color: var(--brand-dark); }
+
+.paid-vat-container {
+    background: #f8f9fa;
+    min-height: 100vh;
+    padding: 1.5rem 0;
+}
+
+.paid-vat-container .page-header {
+    background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+    color: white;
+    padding: 1.5rem;
+    border-radius: 8px;
+    margin-bottom: 2rem;
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+}
+
+.paid-vat-container .page-header h1 {
+    margin: 0;
+    font-size: 1.75rem;
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.paid-vat-container .summary-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 1.5rem;
+    margin-bottom: 2rem;
+}
+
+.paid-vat-container .summary-card {
+    background: white;
+    border-radius: 8px;
+    padding: 1.5rem;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    border-left: 4px solid;
+    transition: transform 0.2s ease;
+}
+
+.paid-vat-container .summary-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+}
+
+.paid-vat-container .summary-card.collected {
+    border-color: #10b981;
+}
+
+.paid-vat-container .summary-card.paid {
+    border-color: #0891b2;
+}
+
+.paid-vat-container .summary-card.pending {
+    border-color: #f59e0b;
+}
+
+.paid-vat-container .summary-card-header {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin-bottom: 0.75rem;
+}
+
+.paid-vat-container .summary-card-icon {
+    font-size: 2rem;
+}
+
+.paid-vat-container .summary-card.collected .summary-card-icon {
+    color: #10b981;
+}
+
+.paid-vat-container .summary-card.paid .summary-card-icon {
+    color: #0891b2;
+}
+
+.paid-vat-container .summary-card.pending .summary-card-icon {
+    color: #f59e0b;
+}
+
+.paid-vat-container .summary-card-title {
+    font-size: 0.875rem;
+    color: #64748b;
+    font-weight: 500;
+}
+
+.paid-vat-container .summary-card-value {
+    font-size: 1.75rem;
+    font-weight: 700;
+    color: #1e293b;
+    margin: 0;
+}
+
+.paid-vat-container .summary-card-subtitle {
+    font-size: 0.75rem;
+    color: #94a3b8;
+    margin-top: 0.25rem;
+}
+
+.paid-vat-container .filter-card {
+    background: white;
+    border-radius: 8px;
+    padding: 1.5rem;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
+}
+
+.paid-vat-container .filter-card h3 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: #1e293b;
+    margin-bottom: 1rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.paid-vat-container .filter-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1rem;
+}
+
+.paid-vat-container .form-group label {
+    display: block;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: #475569;
+    margin-bottom: 0.25rem;
+}
+
+.paid-vat-container .form-control {
+    width: 100%;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    font-size: 0.875rem;
+}
+
+.paid-vat-container .date-range {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.paid-vat-container .date-input {
+    width: 60px;
+    padding: 0.4rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    text-align: center;
+    font-size: 0.875rem;
+}
+
+.paid-vat-container .action-buttons {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-top: 1rem;
+}
+
+.paid-vat-container .btn {
+    padding: 0.5rem 1rem;
+    border: none;
+    border-radius: 6px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.paid-vat-container .btn-primary {
+    background: linear-gradient(135deg, #0891b2 0%, #0e7490 100%);
+    color: white;
+}
+
+.paid-vat-container .btn-primary:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 8px rgba(8, 145, 178, 0.3);
+}
+
+.paid-vat-container .btn-success {
+    background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+    color: white;
+}
+
+.paid-vat-container .btn-warning {
+    background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+    color: white;
+}
+
+.paid-vat-container .info-card {
+    background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%);
+    border: 1px solid #93c5fd;
+    border-radius: 8px;
+    padding: 1.25rem;
+    margin-bottom: 2rem;
+}
+
+.paid-vat-container .info-card-content {
+    display: flex;
+    align-items: flex-start;
+    gap: 1rem;
+}
+
+.paid-vat-container .info-card-icon {
+    font-size: 2rem;
+    color: #0891b2;
+    flex-shrink: 0;
+}
+
+.paid-vat-container .info-card-text h4 {
+    font-size: 1rem;
+    font-weight: 600;
+    color: #1e293b;
+    margin: 0 0 0.5rem 0;
+}
+
+.paid-vat-container .info-card-text p {
+    font-size: 0.875rem;
+    color: #475569;
+    margin: 0;
+    line-height: 1.6;
+}
+
+.paid-vat-container .info-card-text ul {
+    margin: 0.5rem 0 0 1.5rem;
+    font-size: 0.875rem;
+    color: #475569;
+}
+
+.paid-vat-container .payment-history-card {
+    background: white;
+    border-radius: 8px;
+    padding: 1.5rem;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
+    margin-bottom: 2rem;
+}
+
+.paid-vat-container .payment-history-card h3 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: #1e293b;
+    margin-bottom: 1rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.paid-vat-container .empty-state {
+    text-align: center;
+    padding: 3rem 1rem;
+    color: #94a3b8;
+}
+
+.paid-vat-container .empty-state i {
+    font-size: 4rem;
+    opacity: 0.3;
+    margin-bottom: 1rem;
+}
+
+.paid-vat-container .empty-state p {
+    font-size: 1rem;
+    margin: 0;
+}
+
+@media (max-width: 768px) {
+    .paid-vat-container .summary-cards {
+        grid-template-columns: 1fr;
+    }
+
+    .paid-vat-container .filter-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .paid-vat-container .date-range {
+        flex-wrap: wrap;
+    }
+
+    .paid-vat-container .action-buttons {
+        flex-direction: column;
+        width: 100%;
+    }
+
+    .paid-vat-container .btn {
+        width: 100%;
+        justify-content: center;
+    }
+}
+
+.paid-vat-container { background: transparent; min-height: 0; padding: 1rem 0; } .paid-vat-container .page-header { background: #1f4e5f; box-shadow: none; padding: .9rem 1.1rem; margin-bottom: 1rem; } .paid-vat-container .page-header h1 { font-size: 1.25rem; font-weight: 700; } .paid-vat-container .filter-card, .paid-vat-container .results-table, .paid-vat-container .stats-bar, .paid-vat-container .summary-card { box-shadow: none; border: 1px solid #dfe3e8; } .paid-vat-container .btn-primary, .paid-vat-container .btn-view { background: #1f4e5f; } .paid-vat-container .btn-success { background: #fff; color: #1e7145; border: 1px solid #b7d8c4; } .paid-vat-container .btn-secondary { background: #fff; color: #4a5866; border: 1px solid #c9d1d9; } .paid-vat-container thead { background: #f4f6f8; }
+</style>
+
+<div class="paid-vat-container" dir="rtl">
+    <div class="container-fluid ui-page">
+
+        <!-- Page Header -->
+        <div class="page-header">
+            <h1>
+                <i class="bi bi-cash-coin"></i>
+                <?= $sc_title ?>
+            </h1>
+            <p class="mb-0 mt-2" style="opacity: 0.95; font-size: 0.95rem;">
+                متابعة الضرائب المسددة للهيئة العامة للزكاة والدخل
+            </p>
+        </div>
+
+        <!-- Summary Cards -->
+        <div class="summary-cards">
+
+            <!-- Total Collected VAT -->
+            <div class="summary-card collected">
+                <div class="summary-card-header">
+                    <i class="bi bi-receipt-cutoff summary-card-icon"></i>
+                    <div class="summary-card-title">إجمالي الضرائب المحصلة</div>
+                </div>
+                <div class="summary-card-value">
+                    <?= number_format($total_collected, 2) ?> ر.س
+                </div>
+                <div class="summary-card-subtitle">
+                    من <?= date("d/m/Y", $startfromx) ?> إلى <?= date("d/m/Y", $enddatex) ?>
+                </div>
+            </div>
+
+            <!-- Total Paid VAT -->
+            <div class="summary-card paid">
+                <div class="summary-card-header">
+                    <i class="bi bi-check-circle summary-card-icon"></i>
+                    <div class="summary-card-title">الضرائب المسددة</div>
+                </div>
+                <div class="summary-card-value">
+                    <?= number_format($total_paid, 2) ?> ر.س
+                </div>
+                <div class="summary-card-subtitle">
+                    المبالغ المدفوعة للهيئة
+                </div>
+            </div>
+
+            <!-- Pending Payment -->
+            <div class="summary-card pending">
+                <div class="summary-card-header">
+                    <i class="bi bi-clock-history summary-card-icon"></i>
+                    <div class="summary-card-title">الضرائب المستحقة</div>
+                </div>
+                <div class="summary-card-value">
+                    <?= number_format($pending_payment, 2) ?> ر.س
+                </div>
+                <div class="summary-card-subtitle">
+                    في انتظار السداد
+                </div>
+            </div>
+
+        </div>
+
+        <!-- Information Card -->
+        <div class="info-card">
+            <div class="info-card-content">
+                <i class="bi bi-info-circle info-card-icon"></i>
+                <div class="info-card-text">
+                    <h4>معلومات هامة حول الضرائب المدفوعة</h4>
+                    <p>
+                        يتم حساب الضرائب المحصلة بناءً على السندات المسجلة في النظام.
+                        للحصول على تقرير تفصيلي بالضرائب المحصلة، استخدم التصفية أدناه.
+                    </p>
+                    <ul>
+                        <li>يجب سداد الضرائب للهيئة العامة للزكاة والدخل بشكل دوري</li>
+                        <li>الاحتفاظ بسجلات دقيقة لجميع المعاملات الضريبية</li>
+                        <li>مراجعة الإقرارات الضريبية قبل تقديمها للهيئة</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <!-- Date Filter Card -->
+        <div class="filter-card">
+            <h3>
+                <i class="bi bi-calendar-range"></i>
+                تحديد الفترة الزمنية
+            </h3>
+            <form method="get" action="?" id="dateFilterForm">
+                <input type="hidden" name="formuid" value="<?= str_replace('.', '', microtime() . rand(11111, 99999)); ?>">
+
+                <div class="filter-grid">
+                    <div class="form-group">
+                        <label>من تاريخ</label>
+                        <div class="date-range">
+                            <input type="text" name="dd" class="date-input" placeholder="يوم" value="<?= $daxx[3] ?>">
+                            <span class="date-separator">/</span>
+                            <input type="text" name="mm" class="date-input" placeholder="شهر" value="<?= $daxx[4] ?>">
+                            <span class="date-separator">/</span>
+                            <input type="text" name="yy" class="date-input" placeholder="سنة" value="<?= $daxx[5] ?>" style="width: 80px;">
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label>إلى تاريخ</label>
+                        <div class="date-range">
+                            <input type="text" name="dd2" class="date-input" placeholder="يوم" value="<?= $dax2[3] ?>">
+                            <span class="date-separator">/</span>
+                            <input type="text" name="mm2" class="date-input" placeholder="شهر" value="<?= $dax2[4] ?>">
+                            <span class="date-separator">/</span>
+                            <input type="text" name="yy2" class="date-input" placeholder="سنة" value="<?= $dax2[5] ?>" style="width: 80px;">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="action-buttons">
+                    <button type="submit" class="btn btn-primary">
+                        <i class="bi bi-funnel-fill"></i>
+                        عرض التقرير
+                    </button>
+                    <button type="button" class="btn btn-warning" onclick="window.location.href='vat.all.hnt';">
+                        <i class="bi bi-receipt-cutoff"></i>
+                        عرض السندات الضريبية
+                    </button>
+                    <button type="button" class="btn btn-success" onclick="window.location.href='vat.hnt';">
+                        <i class="bi bi-arrow-right-circle"></i>
+                        عودة
+                    </button>
+                </div>
+            </form>
+        </div>
+
+        <!-- Payment History (Placeholder for future implementation) -->
+        <div class="payment-history-card">
+            <h3>
+                <i class="bi bi-clock-history"></i>
+                سجل المدفوعات الضريبية
+            </h3>
+
+            <div class="empty-state">
+                <i class="bi bi-inbox"></i>
+                <p>لا توجد سجلات دفع متاحة حالياً</p>
+                <p style="font-size: 0.875rem; margin-top: 0.5rem; opacity: 0.7;">
+                    يمكن إضافة وظيفة تسجيل المدفوعات في التحديثات المستقبلية
+                </p>
+            </div>
+        </div>
+
+    </div>
+</div>
+
+<script>
+/**
+ * Paid VAT Reports - Modern JavaScript
+ */
+
+document.addEventListener('DOMContentLoaded', function() {
+    console.log('Paid VAT Reports page initialized');
+
+    // Number input validation for date fields
+    const dateInputs = document.querySelectorAll('.date-input');
+    dateInputs.forEach(input => {
+        input.addEventListener('input', function() {
+            this.value = this.value.replace(/[^0-9]/g, '');
+        });
+    });
+
+    // Summary cards animation
+    const summaryCards = document.querySelectorAll('.summary-card');
+    summaryCards.forEach((card, index) => {
+        setTimeout(() => {
+            card.style.opacity = '0';
+            card.style.transform = 'translateY(20px)';
+            card.style.transition = 'all 0.4s ease';
+
+            setTimeout(() => {
+                card.style.opacity = '1';
+                card.style.transform = 'translateY(0)';
+            }, 50);
+        }, index * 100);
+    });
+});
+
+/**
+ * Export report functionality (placeholder for future implementation)
+ */
+function exportVATReport() {
+    if (typeof showBootstrapNotification === 'function') {
+        showBootstrapNotification('جاري تصدير التقرير...', 'info', 2000);
+    }
+    // Implement export functionality here
+}
+</script>
+
+<?php
+require("../../../foter.hnt");
+?>

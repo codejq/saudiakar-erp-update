@@ -1,0 +1,67 @@
+<?php
+// Records that can hold attachments from the upload center: table => id column.
+// Each table has an `attachedimages` column holding a comma list of upfiles ids.
+function attachment_targets() {
+    return [
+        'sanad'     => 'idsanad',      // receipt vouchers
+        'sanadsarf' => 'sanadid',      // payment vouchers
+        'egar'      => 'rakam3akdid',  // rent contracts
+        'recive_voucher'  => 'id',     // office receipt vouchers (hnt-office)
+        'payment_voucher' => 'id',     // office payment vouchers (hnt-office)
+    ];
+}
+
+// Validated target or null: ['table' => ..., 'idcol' => ..., 'id' => int]
+function attachment_target($table, $idcol, $id) {
+    $targets = attachment_targets();
+    $table = trim((string)$table);
+    $id = intval($id);
+    if (!isset($targets[$table]) || $targets[$table] !== trim((string)$idcol) || $id <= 0) {
+        return null;
+    }
+    return ['table' => $table, 'idcol' => $targets[$table], 'id' => $id];
+}
+
+// Clean comma list of positive file ids: "12,15,20"
+function attachment_ids($list) {
+    $ids = array_unique(array_filter(array_map('intval', explode(',', (string)$list)), function ($v) { return $v > 0; }));
+    return implode(',', $ids);
+}
+
+// Arabic label of a record, for titles: "سند القبض رقم"
+function attachment_label($table) {
+    $labels = [
+        'sanad' => 'سند القبض رقم', 'sanadsarf' => 'سند الصرف رقم', 'egar' => 'العقد رقم',
+        'recive_voucher' => 'سند القبض رقم', 'payment_voucher' => 'سند الصرف رقم',
+    ];
+    return $labels[$table] ?? 'السجل رقم';
+}
+
+// True when the table already has the attachedimages column (the migration may not have run yet)
+function attachment_ready($link, $table) {
+    static $cache = [];
+    if (!isset(attachment_targets()[$table])) return false;
+    if (!isset($cache[$table])) {
+        $r = mysql_query("SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{$table}' AND COLUMN_NAME = 'attachedimages' LIMIT 1", $link);
+        $cache[$table] = $r && mysql_num_rows($r) > 0;
+    }
+    return $cache[$table];
+}
+
+// Paperclip button for a list row; opens the attachments modal (attachment_modal.hnt)
+function attachment_button($table, $idcol, $id, $attachedimages) {
+    $id = intval($id);
+    $n = count(array_filter(array_map('intval', explode(',', (string)$attachedimages))));
+    $url = '/aqary/admin/include/uploadcenter.hnt?table=' . rawurlencode($table) . '&tableid=' . rawurlencode($idcol) . '&tableidvalue=' . $id;
+    $title = $n ? "عرض المرفقات ({$n})" : 'إضافة مرفقات';
+    return "<a href='{$url}' target='_blank' class='btn btn-sm " . ($n ? 'btn-outline-primary' : 'btn-outline-secondary') . " att-open'"
+        . " data-att-table='" . htmlspecialchars($table, ENT_QUOTES) . "' data-att-id='{$id}' data-att-label='" . htmlspecialchars(attachment_label($table), ENT_QUOTES, 'UTF-8') . "'"
+        . " title='{$title}'><i class='bi bi-paperclip'></i><span class='att-n'>" . ($n ?: '') . "</span></a>";
+}
+
+// Current attachment list of a validated target
+function attachment_read($link, $target) {
+    if (!attachment_ready($link, $target['table'])) return null;
+    $row = mysql_fetch_array(mysql_query("SELECT attachedimages FROM `{$target['table']}` WHERE `{$target['idcol']}` = {$target['id']} LIMIT 1", $link));
+    return $row ? attachment_ids($row['attachedimages']) : null;
+}

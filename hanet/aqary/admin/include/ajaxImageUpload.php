@@ -11,10 +11,32 @@ if (!defined('APP_BASE_PATH')) {
     define('APP_BASE_PATH', '/aqary');
 }
 
-if($_POST['photoid']){
-	$sql="update upfiles   set 	filedescription='".$_POST['photodescription']."' where id='{$_POST['photoid']}'";
-	mysql_query($sql);
-	echo " تم تعديل الوصف الي : " . $_POST['photodescription']."<ok>";
+// Logged-in users only
+if (empty($_SESSION['useridv'])) {
+	http_response_code(401);
+	echo '<span class="imgList text-danger">انتهت الجلسة، سجّل الدخول مرة أخرى</span>';
+	exit();
+}
+
+// Text for SQL (escaped) and for HTML output
+function upl_sql($value) {
+	global $link;
+	return mysql_real_escape_string(trim((string)$value), $link);
+}
+function upl_html($value) {
+	return htmlspecialchars(trim((string)$value), ENT_QUOTES, 'UTF-8');
+}
+
+if (!empty($_POST['photoid'])) {
+	$photoId = intval($_POST['photoid']);
+	$description = $_POST['photodescription'] ?? '';
+	$sql = "UPDATE upfiles SET filedescription='" . upl_sql($description) . "' WHERE id=" . $photoId;
+	if ($photoId > 0 && mysql_query($sql, $link)) {
+		echo " تم تعديل الوصف الي : " . upl_html($description) . "<ok>";
+	} else {
+		http_response_code(500);
+		echo "تعذر حفظ الوصف";
+	}
 	exit();
 }
 
@@ -62,7 +84,10 @@ function gd_create_scaled_image($file_path,  $options) {
             default:
                 return false;
         }
-        $src_img = $src_func($file_path);
+        $src_img = @$src_func($file_path);
+        if (!$src_img) {
+            return false; // not a readable image: keep the file, skip the thumbnail
+        }
         $image_oriented = false;
 
         $max_width = $img_width = imagesx($src_img);
@@ -196,15 +221,25 @@ function get_thumbnail_url($filename) {
 
 
 $valid_formats = array("jpg", "png", "gif", "bmp","jpeg");
-$invalid_formats = array("php", "inc", "exe", "bat","shl","dll","hnt","vbs","js","aspx","asp");
-if(isset($_POST) and $_SERVER['REQUEST_METHOD'] == "POST") 
+// Files that could run on the server or run script in the browser when opened
+$invalid_formats = array("php", "php3", "php4", "php5", "php7", "php8", "phtml", "pht", "phar", "phps", "inc", "hnt",
+	"exe", "bat", "cmd", "com", "msi", "shl", "sh", "cgi", "pl", "py", "dll", "vbs", "js", "mjs", "jsp", "aspx", "asp", "ashx",
+	"htaccess", "htpasswd", "ini", "html", "htm", "xhtml", "shtml", "svg", "svgz", "xml");
+$captionSql = upl_sql($_POST['photoscaption'] ?? '');
+$captionHtml = upl_html($_POST['photoscaption'] ?? '');
+$ownerId = intval($_REQUEST['mostagerid'] ?? 0);
+$userId = intval($_SESSION['useridv']);
+if(isset($_POST) and $_SERVER['REQUEST_METHOD'] == "POST" and !empty($_FILES['photos']['name']) and is_array($_FILES['photos']['name']))
 {
-	
+
 
     foreach ($_FILES['photos']['name'] as $name => $value)
     {
-	
+
         $filename = stripslashes($_FILES['photos']['name'][$name]);
+        if ($filename === '' || !is_uploaded_file($_FILES['photos']['tmp_name'][$name])) {
+            continue;
+        }
         $size=filesize($_FILES['photos']['tmp_name'][$name]);
         //get the extension of the file in a lower case format
           $ext = getExtension($filename);
@@ -220,14 +255,16 @@ if(isset($_POST) and $_SERVER['REQUEST_METHOD'] == "POST")
            if (move_uploaded_file($_FILES['photos']['tmp_name'][$name], $newname)) 
            {
 	       $time=time();
-		   $sql="insert into upfiles set 
-					filename ='".$image_name."', 
-					filedescription='".$_POST['photoscaption']."',
-					ownerid='".$mostagerid."',
-					userid='".$user_data['userid']."',
-					category='temp' ";
+		   $sql="insert into upfiles set
+					filename ='".upl_sql($image_name)."',
+					filedescription='".$captionSql."',
+					ownerid='".$ownerId."',
+					userid='".$userId."',
+					category='temp',
+					formuid='',
+					category_id=0 ";
 			mysql_query($sql,$link);
-			$id = mysql_insert_id();
+			$id = intval(mysql_insert_id($link));
 			//if this file is image
 			if(in_array($ext,$valid_formats)){
 				$thumb_url = get_thumbnail_url($image_name);
@@ -237,8 +274,8 @@ if(isset($_POST) and $_SERVER['REQUEST_METHOD'] == "POST")
 						<img src='{$thumb_url}' onclick=\"window.open('{$file_url}');\"  class='imgListimg' ><br/>
 						<form id='imageform-{$id}' method='post'  enctype='multipart/form-data'   action='/aqary/admin/include/ajaxImageUpload.php' style='clear:both'>
 						<input type='hidden' name='photoid' value='{$id}' class='photoid' >
-						<input type='text'	value='{$_POST['photoscaption']}'
-						originalvalue='{$_POST['photoscaption']}' photoid='{$id}' id='photo-{$id}' name='photodescription' class='imagedescription' >
+						<input type='text'	value='{$captionHtml}'
+						originalvalue='{$captionHtml}' photoid='{$id}' id='photo-{$id}' name='photodescription' class='imagedescription' >
 						</form>
 						<div id='imageloadstatus-{$id}' style='display:none'><img src='/aqary/admin/images/loader.gif' alt='Uploading....'/></div>
 					</div>
@@ -257,8 +294,8 @@ if(isset($_POST) and $_SERVER['REQUEST_METHOD'] == "POST")
 						<img src='{$thumb_url}' onclick=\"window.open('{$file_url}');\" class='imgListimg' ><br/>
 						<form id='imageform-{$id}' method='post'  enctype='multipart/form-data' action='/aqary/admin/include/ajaxImageUpload.php' style='clear:both'>
 						<input type='hidden' name='photoid' value='{$id}' class='photoid'>
-						<input type='text'	value='{$_POST['photoscaption']}'
-						originalvalue='{$_POST['photoscaption']}' photoid='{$id}' id='photo-{$id}' name='photodescription' class='imagedescription' >
+						<input type='text'	value='{$captionHtml}'
+						originalvalue='{$captionHtml}' photoid='{$id}' id='photo-{$id}' name='photodescription' class='imagedescription' >
 						</form>
 						<div id='imageloadstatus-{$id}' style='display:none'><img src='/aqary/admin/images/loader.gif' alt='Uploading....'/></div>
 					</div>
@@ -269,20 +306,20 @@ if(isset($_POST) and $_SERVER['REQUEST_METHOD'] == "POST")
 	       }
 	       else
 	       {
-	        echo '<span class="imgList">You have exceeded the size limit! so moving unsuccessful! </span>';
+	        echo '<span class="imgList">تعذر حفظ الملف ' . upl_html($filename) . '</span>';
             }
 
 	       }
 		   else
 		   {
-			echo '<span class="imgList">You have exceeded the size limit!</span>';
+			echo '<span class="imgList">حجم الملف ' . upl_html($filename) . ' أكبر من المسموح</span>';
           
 	       }
        
           }
           else
          { 
-	     	echo '<span class="imgList">Unknown extension!</span>';
+	     	echo '<span class="imgList">نوع الملف ' . upl_html($filename) . ' غير مسموح</span>';
            
 	     }
            

@@ -1,0 +1,44 @@
+<?php
+// Add or remove upload-center files on a record's attachment list (receipt, payment voucher, contract).
+// GET/POST: table, tableid, tableidvalue, attachedimages ("12,15"), mode = add (default) | remove
+error_reporting(0);
+include_once "../../nocash.hnt";
+session_start();
+include('../../connectdb.hnt');
+require_once __DIR__ . '/attachment_targets.hnt';
+
+header('Content-Type: application/json; charset=UTF-8');
+$respond = function ($result, $extra = []) {
+    echo json_encode(['result' => $result] + $extra, JSON_UNESCAPED_UNICODE);
+    exit;
+};
+
+if (empty($_SESSION['useridv'])) {
+    http_response_code(401);
+    $respond('Error Login');
+}
+
+$target = attachment_target($_REQUEST['table'] ?? '', $_REQUEST['tableid'] ?? '', $_REQUEST['tableidvalue'] ?? 0);
+if (!$target) {
+    $respond('Error No Table');
+}
+
+$current = attachment_read($link, $target);
+if ($current === null) {
+    $respond('Error No Record');
+}
+
+$changed = attachment_ids($_REQUEST['attachedimages'] ?? '');
+$list = $current === '' ? [] : explode(',', $current);
+if (($_REQUEST['mode'] ?? 'add') === 'remove') {
+    $drop = $changed === '' ? [] : explode(',', $changed);
+    $list = array_values(array_diff($list, $drop));
+} else {
+    $list = array_merge($list, $changed === '' ? [] : explode(',', $changed));
+}
+$data = attachment_ids(implode(',', $list));
+
+if ($data !== $current) {
+    mysql_query("UPDATE `{$target['table']}` SET attachedimages = '" . mysql_real_escape_string($data, $link) . "' WHERE `{$target['idcol']}` = {$target['id']} LIMIT 1", $link);
+}
+$respond('done', ['attachedimages' => $data]);
