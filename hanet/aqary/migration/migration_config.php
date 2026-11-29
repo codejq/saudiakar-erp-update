@@ -99,6 +99,10 @@ $migration_tables = [
     'letters',
     'payment_voucher',
     'recive_voucher',
+
+    // Upload center files. Must stay after sanad, sanadsarf, egar and the vouchers:
+    // their attachedimages lists point to upfiles ids. Uses migrateUpfiles(), never the generic copy.
+    'upfiles',
 ];
 
 
@@ -152,6 +156,7 @@ $text_columns = [
     'letters' => ['letterdata', 'letterlastupdated', 'lettertitle', 'formuid'],
     'eradat' => ['mostagername', 'recivername', 'pymentdesription', 'sanadrakam', 'mostagerid', 'tasfia', 'formuid'],
     'masrofat' => ['payedby', 'payeddue', 'tasfia', 'formuid'],
+    'upfiles' => ['filedescription', 'category', 'formuid'],
     'user' => ['username', 'password', 'name', 'mainpage', 'seeothermasder', 'bgimage', 'googlex', 'googley', 'googlezoom', 'countryname', 'cityname', 'mokhatatname', 'formuid'],
 ];
 

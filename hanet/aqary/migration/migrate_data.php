@@ -681,7 +681,11 @@ $migration_start_time = time();
                     $stmt->execute();
                     $stmt->close();
 
-                    // Delete existing data from the table in new database
+                    // Delete existing data from the table in new database.
+                    // Never for upfiles: it holds files uploaded in the new system; migrateUpfiles() merges instead.
+                    if ($remigrate_table === 'upfiles') {
+                        logMessage("upfiles is merged, not cleared: files uploaded in the new system are kept", 'INFO');
+                    } else {
                     logMessage("Clearing existing data from table: $remigrate_table", 'INFO');
                     $new_db->query("SET FOREIGN_KEY_CHECKS = 0");
                     $delete_result = $new_db->query("DELETE FROM `$remigrate_table`");
@@ -692,6 +696,7 @@ $migration_start_time = time();
                         logMessage("Warning: Could not delete existing data: " . $new_db->error, 'WARNING');
                     }
                     $new_db->query("SET FOREIGN_KEY_CHECKS = 1");
+                    }
 
                     // Re-migrate the single table
                     performSingleTableMigration($old_db, $new_db, $remigrate_table);
@@ -810,8 +815,10 @@ function performMigration($old_db, $new_db, $tables) {
             continue;
         }
 
-        // Migrate the table
-        $result = migrateTable($old_db, $new_db, $table_name);
+        // Migrate the table (upload center files keep the new system's uploads)
+        $result = $table_name === 'upfiles'
+            ? migrateUpfiles($old_db, $new_db)
+            : migrateTable($old_db, $new_db, $table_name);
 
         if ($result) {
             $migrated_tables_count++;
@@ -1042,8 +1049,10 @@ function performSingleTableMigration($old_db, $new_db, $table_name) {
         return;
     }
 
-    // Migrate the table
-    $result = migrateTable($old_db, $new_db, $table_name);
+    // Migrate the table (upload center files keep the new system's uploads)
+    $result = $table_name === 'upfiles'
+        ? migrateUpfiles($old_db, $new_db)
+        : migrateTable($old_db, $new_db, $table_name);
 
     // Re-enable foreign key checks if configured
     if ($performance_settings['disable_foreign_keys']) {
@@ -1058,6 +1067,261 @@ function performSingleTableMigration($old_db, $new_db, $table_name) {
     logMessage("Total time: " . formatDuration($duration), 'INFO');
     logMessage("Result: " . ($result ? "SUCCESS" : "FAILED"), $result ? 'SUCCESS' : 'ERROR');
     logMessage("Peak memory usage: " . formatBytes(memory_get_peak_usage(true)), 'INFO');
+}
+
+/**
+ * Records whose `attachedimages` column holds a comma list of upfiles ids: table => primary key.
+ * Same list as admin/include/attachment_targets.hnt.
+ */
+function upfilesAttachmentTables() {
+    return [
+        'sanad'           => 'idsanad',
+        'sanadsarf'       => 'sanadid',
+        'egar'            => 'rakam3akdid',
+        'recive_voucher'  => 'id',
+        'payment_voucher' => 'id',
+    ];
+}
+
+/** Positive integer ids of a comma list (",12,15" -> [12, 15]), order kept, duplicates removed */
+function upfilesIdList($list) {
+    $ids = [];
+    foreach (explode(',', (string)$list) as $part) {
+        $id = (int)trim($part);
+        if ($id > 0 && !in_array($id, $ids, true)) {
+            $ids[] = $id;
+        }
+    }
+    return $ids;
+}
+
+function upfilesHasColumn($db, $table, $column) {
+    if (!tableExists($db, $table)) {
+        return false;
+    }
+    $r = $db->query("SHOW COLUMNS FROM `$table` LIKE '" . $db->real_escape_string($column) . "'");
+    return $r && $r->num_rows > 0;
+}
+
+/**
+ * Merge the old upload center (upfiles) into the new database without losing files
+ * uploaded in the new system after the first migration.
+ *
+ * The new system may already have rows that reuse old ids (old id 3 = old file, new id 3 = a new upload).
+ *  1. Each new row whose id belongs to a different old file is moved to a free id above both tables.
+ *     The move is written to `migration_upfiles_map` first, so an interrupted run finishes on the next run.
+ *  2. Records (receipts, payment vouchers, contracts, office vouchers) are repointed to the moved ids.
+ *     Only ids that are NOT in the same record's old-database value are repointed: those were attached
+ *     in the new system. Ids the record already had in the old database stay as they are (old files).
+ *  3. Old rows missing from the new table are inserted with their original ids. Existing rows are never
+ *     overwritten.
+ * Safe to run again: moved rows, repointed records and inserted rows are all detected and skipped.
+ * DRY_RUN only logs what would change.
+ */
+function migrateUpfiles($old_db, $new_db) {
+    $table = 'upfiles';
+    $started = time();
+    $dry = DRY_RUN;
+
+    logMessage("", 'INFO');
+    logMessage("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", 'INFO');
+    logMessage("Merging upload center files: $table" . ($dry ? " (DRY RUN, nothing is written)" : ""), 'INFO');
+    logMessage("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", 'INFO');
+
+    try {
+        updateTableStatus($new_db, $table, ['status' => 'in_progress', 'started_at' => date('Y-m-d H:i:s')]);
+
+        // Columns copied: those present in both tables
+        $columns = array_values(array_intersect(getTableColumns($old_db, $table), getTableColumns($new_db, $table)));
+        if (!in_array('id', $columns, true) || !in_array('filename', $columns, true)) {
+            throw new Exception("upfiles must have id and filename columns in both databases");
+        }
+        logMessage("Common columns: " . implode(', ', $columns), 'INFO');
+
+        // Old rows: id => filename
+        $oldFiles = [];
+        $r = $old_db->query("SELECT id, filename FROM `$table`");
+        if (!$r) throw new Exception("Failed to read old upfiles: " . $old_db->error);
+        while ($row = $r->fetch_assoc()) $oldFiles[(int)$row['id']] = (string)$row['filename'];
+        $r->free();
+
+        // New rows: id => filename
+        $newFiles = [];
+        $r = $new_db->query("SELECT id, filename FROM `$table`");
+        if (!$r) throw new Exception("Failed to read new upfiles: " . $new_db->error);
+        while ($row = $r->fetch_assoc()) $newFiles[(int)$row['id']] = (string)$row['filename'];
+        $r->free();
+
+        $oldMax = $oldFiles ? max(array_keys($oldFiles)) : 0;
+        $newMax = $newFiles ? max(array_keys($newFiles)) : 0;
+        logMessage("Old upfiles: " . count($oldFiles) . " rows (max id $oldMax). New upfiles: " . count($newFiles) . " rows (max id $newMax)", 'INFO');
+        updateTableStatus($new_db, $table, ['total_rows' => count($oldFiles)]);
+
+        // ── 1. Move new uploads that sit on an old file's id ──────────────────────────
+        if (!$dry) {
+            $ok = $new_db->query("CREATE TABLE IF NOT EXISTS `migration_upfiles_map` (
+                `old_id` INT NOT NULL PRIMARY KEY,
+                `new_id` INT NOT NULL UNIQUE,
+                `filename` VARCHAR(1000) NOT NULL,
+                `created_at` DATETIME NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            if (!$ok) throw new Exception("Failed to create migration_upfiles_map: " . $new_db->error);
+        }
+
+        // Moves already recorded by an earlier run: old_id => [new_id, filename]
+        $map = [];
+        if (!$dry || tableExists($new_db, 'migration_upfiles_map')) {
+            $r = $new_db->query("SELECT old_id, new_id, filename FROM migration_upfiles_map");
+            if ($r) {
+                while ($row = $r->fetch_assoc()) $map[(int)$row['old_id']] = [(int)$row['new_id'], (string)$row['filename']];
+                $r->free();
+            }
+        }
+
+        $nextId = max($oldMax, $newMax);
+        foreach ($map as $m) $nextId = max($nextId, $m[0]);
+
+        foreach ($newFiles as $id => $filename) {
+            if (isset($map[$id]) || !isset($oldFiles[$id]) || $oldFiles[$id] === $filename) {
+                continue; // already planned, no old file on this id, or it is the old file itself
+            }
+            $nextId++;
+            $map[$id] = [$nextId, $filename];
+            logMessage("New upload #$id ($filename) clashes with old file #$id ({$oldFiles[$id]}): moving it to #$nextId", 'INFO');
+            if (!$dry) {
+                $stmt = $new_db->prepare("INSERT INTO migration_upfiles_map (old_id, new_id, filename, created_at) VALUES (?, ?, ?, NOW())");
+                $stmt->bind_param('iis', $id, $nextId, $filename);
+                if (!$stmt->execute()) throw new Exception("Failed to record move of #$id: " . $stmt->error);
+                $stmt->close();
+            }
+        }
+
+        $moved = 0;
+        foreach ($map as $fromId => $m) {
+            list($toId, $filename) = $m;
+            // Move only while the row is still on its old id and the target id is free
+            if (($newFiles[$fromId] ?? null) !== $filename) continue;
+            if (isset($newFiles[$toId])) throw new Exception("Cannot move upload #$fromId: id #$toId is already used");
+            if (!$dry) {
+                $stmt = $new_db->prepare("UPDATE `$table` SET id = ? WHERE id = ? AND filename = ?");
+                $stmt->bind_param('iis', $toId, $fromId, $filename);
+                if (!$stmt->execute()) throw new Exception("Failed to move upload #$fromId: " . $stmt->error);
+                $stmt->close();
+            }
+            unset($newFiles[$fromId]);
+            $newFiles[$toId] = $filename;
+            $moved++;
+        }
+        logMessage("New uploads moved to free ids: $moved", $moved ? 'SUCCESS' : 'INFO');
+
+        // ── 2. Repoint records that use a moved upload ───────────────────────────────
+        $repointed = 0;
+        if ($map) {
+            foreach (upfilesAttachmentTables() as $recTable => $pk) {
+                if (!upfilesHasColumn($new_db, $recTable, 'attachedimages')) {
+                    logMessage("$recTable: no attachedimages column in the new database, skipped", 'INFO');
+                    continue;
+                }
+
+                // The record's attachments in the old database (those ids are old files)
+                $oldLists = [];
+                if (upfilesHasColumn($old_db, $recTable, 'attachedimages')) {
+                    $r = $old_db->query("SELECT `$pk` AS k, attachedimages FROM `$recTable` WHERE attachedimages <> ''");
+                    if (!$r) throw new Exception("Failed to read old $recTable: " . $old_db->error);
+                    while ($row = $r->fetch_assoc()) $oldLists[(string)$row['k']] = upfilesIdList($row['attachedimages']);
+                    $r->free();
+                }
+
+                $r = $new_db->query("SELECT `$pk` AS k, attachedimages FROM `$recTable` WHERE attachedimages <> ''");
+                if (!$r) throw new Exception("Failed to read new $recTable: " . $new_db->error);
+                $updates = [];
+                while ($row = $r->fetch_assoc()) {
+                    $key = (string)$row['k'];
+                    $hadBefore = $oldLists[$key] ?? [];
+                    $ids = upfilesIdList($row['attachedimages']);
+                    $changed = false;
+                    foreach ($ids as $i => $fid) {
+                        if (isset($map[$fid]) && !in_array($fid, $hadBefore, true)) {
+                            $ids[$i] = $map[$fid][0];
+                            $changed = true;
+                        }
+                    }
+                    if ($changed) $updates[$key] = [$row['attachedimages'], implode(',', $ids)];
+                }
+                $r->free();
+
+                foreach ($updates as $key => $u) {
+                    logMessage("$recTable $pk=$key: attachments '{$u[0]}' -> '{$u[1]}'", 'INFO');
+                    if (!$dry) {
+                        $stmt = $new_db->prepare("UPDATE `$recTable` SET attachedimages = ? WHERE `$pk` = ? AND attachedimages = ?");
+                        $stmt->bind_param('sss', $u[1], $key, $u[0]);
+                        if (!$stmt->execute()) throw new Exception("Failed to update $recTable $pk=$key: " . $stmt->error);
+                        $stmt->close();
+                    }
+                    $repointed++;
+                }
+            }
+        }
+        logMessage("Records repointed to moved uploads: $repointed", $repointed ? 'SUCCESS' : 'INFO');
+
+        // ── 3. Insert old rows that are missing ──────────────────────────────────────
+        $inserted = 0;
+        $present = 0;
+        $blocked = 0;
+        $colList = '`' . implode('`, `', $columns) . '`';
+        $r = $old_db->query("SELECT $colList FROM `$table` ORDER BY id");
+        if (!$r) throw new Exception("Failed to read old upfiles rows: " . $old_db->error);
+        while ($row = $r->fetch_assoc()) {
+            $id = (int)$row['id'];
+            if (isset($newFiles[$id])) {
+                if ($newFiles[$id] === (string)$row['filename']) {
+                    $present++;
+                } else {
+                    // Should not happen after step 1; never overwrite a new upload
+                    $blocked++;
+                    logMessage("Old file #$id ({$row['filename']}) not inserted: id holds {$newFiles[$id]}", 'WARNING');
+                }
+                continue;
+            }
+            $values = [];
+            foreach ($columns as $col) {
+                $v = $row[$col];
+                if (needsEncodingConversion($table, $col)) $v = convertEncoding($v);
+                $values[] = $v === null ? 'NULL' : "'" . $new_db->real_escape_string((string)$v) . "'";
+            }
+            if (!$dry && !$new_db->query("INSERT INTO `$table` ($colList) VALUES (" . implode(', ', $values) . ")")) {
+                $blocked++;
+                logMessage("Insert error for old file #$id: " . $new_db->error, 'WARNING');
+                continue;
+            }
+            $newFiles[$id] = (string)$row['filename'];
+            $inserted++;
+        }
+        $r->free();
+
+        logMessage("Old files inserted: $inserted, already present: $present, not inserted: $blocked", $blocked ? 'WARNING' : 'SUCCESS');
+
+        if ($dry) {
+            updateTableStatus($new_db, $table, ['status' => 'pending', 'started_at' => null]);
+            logMessage("DRY RUN finished: set DRY_RUN to false in migration_config.php to apply", 'INFO');
+            return true;
+        }
+
+        updateTableStatus($new_db, $table, [
+            'status' => $blocked ? 'error' : 'completed',
+            'migrated_rows' => $inserted + $present,
+            'completed_at' => date('Y-m-d H:i:s'),
+            'error_message' => $blocked ? "$blocked old files were not inserted, see log" : null,
+        ]);
+        logMessage("✅ upfiles merged in " . formatDuration(time() - $started), $blocked ? 'WARNING' : 'SUCCESS');
+        return $blocked === 0;
+
+    } catch (Exception $e) {
+        $msg = "Error merging upfiles: " . $e->getMessage();
+        logMessage($msg, 'ERROR');
+        updateTableStatus($new_db, $table, ['status' => 'error', 'error_message' => $msg]);
+        return false;
+    }
 }
 
 // Close database connections when script ends
