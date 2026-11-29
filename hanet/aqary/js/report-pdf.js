@@ -192,6 +192,29 @@
         };
     }
 
+    /**
+     * HTML comments are drawn through XML (SVG foreignObject), where "--" inside a comment
+     * is an error and the whole drawing fails (e.g. "<!-- ------ جافا سكربت ------ -->").
+     * Comments are never shown, so take them out while drawing. Returns a function that puts them back.
+     */
+    function removeComments(root) {
+        var undo = [];
+        try {
+            var walker = document.createTreeWalker(root, NodeFilter.SHOW_COMMENT), list = [], n;
+            while ((n = walker.nextNode())) list.push(n);
+            list.forEach(function (c) {
+                try { undo.push([c, c.parentNode, c.nextSibling]); c.parentNode.removeChild(c); } catch (e) { undo.pop(); }
+            });
+        } catch (e) {
+            if (window.console) console.warn('ReportPdf removeComments:', e);
+        }
+        return function () {
+            for (var i = undo.length - 1; i >= 0; i--) {
+                try { undo[i][1].insertBefore(undo[i][0], undo[i][2]); } catch (e) { /* node moved meanwhile */ }
+            }
+        };
+    }
+
     function sectionBox(table, section) {
         if (!section || !section.getClientRects().length) return null;
         var t = table.getBoundingClientRect().top, r = section.getBoundingClientRect();
@@ -202,7 +225,13 @@
     function generate(opts) {
         var table = document.getElementById('main_report_data');
         if (!table) return Promise.reject(new Error('main_report_data not found'));
-        return imagesSettled(table, 3000).then(function () { return generateNow(opts || {}, table); });
+        return imagesSettled(table, 3000).then(function () {
+            try {
+                return generateNow(opts || {}, table);
+            } catch (e) {
+                return Promise.reject(e);   // setup error: report it like any other failure
+            }
+        });
     }
 
     function generateNow(opts, table) {
@@ -215,14 +244,28 @@
         hideStyle.textContent = '#main_report_data .screenonly, #main_report_data .np { display: none !important; }';
         document.head.appendChild(hideStyle);
         var issues = [];   // problems reported to the user; the file is still made
-        var restoreImages = patchBrokenImages(table, false, issues);
-
-        var cssW = table.getBoundingClientRect().width;
-        var cssH = table.scrollHeight;
-        var head = sectionBox(table, table.tHead);
-        var foot = sectionBox(table, table.tFoot);
-        var bodyTop = head ? head.bottom : 0;
-        var bodyBottom = foot ? foot.top : cssH;
+        var restoreImages = function () {}, restoreComments = function () {};
+        // Put the page back as it was (each step on its own, so one failure does not skip the rest)
+        var cleanup = function () {
+            try { restoreImages(); } catch (e) { if (window.console) console.warn('ReportPdf restore images:', e); }
+            try { restoreComments(); } catch (e) { if (window.console) console.warn('ReportPdf restore comments:', e); }
+            try { hideStyle.remove(); } catch (e) { /* already gone */ }
+            try { if (wasEditable) editable.contentEditable = 'true'; } catch (e) { /* ignore */ }
+        };
+        var cssW, cssH, head, foot, bodyTop, bodyBottom;
+        try {
+            restoreImages = patchBrokenImages(table, false, issues);
+            restoreComments = removeComments(table);
+            cssW = table.getBoundingClientRect().width;
+            cssH = table.scrollHeight;
+            head = sectionBox(table, table.tHead);
+            foot = sectionBox(table, table.tFoot);
+            bodyTop = head ? head.bottom : 0;
+            bodyBottom = foot ? foot.top : cssH;
+        } catch (e) {
+            cleanup();
+            throw e;
+        }
         return libs().then(function (l) {
             return capture(table, l[0], cssW, cssH, issues).then(function (shot) { return { shot: shot, jsPDF: l[1].jsPDF }; });
         }).then(function (r) {
@@ -303,11 +346,7 @@
 
             pdf.setProperties({ title: title });
             return { pdf: pdf, name: title + '.pdf', pages: slices.length, issues: issues };
-        }).finally(function () {
-            restoreImages();
-            hideStyle.remove();
-            if (wasEditable) editable.contentEditable = 'true';
-        });
+        }).finally(cleanup);
     }
 
     /**
