@@ -512,6 +512,7 @@ if ($allprevilage && isset($_SESSION)) {
 			var ico = "width:22px;text-align:center;";
 			var html =
 				"<div style='display:flex;flex-direction:column;gap:10px;'>" +
+					"<button type='button' class='button uifont16 sharemenu-wabtn' onclick='shareCopyForWhatsapp(this);' style='" + btn + "'>" + waLabel('نسخ للواتساب') + "</button>" +
 					"<button type='button' class='button uifont16 sharemenu-imgbtn' onclick='shareDownloadImages(this);' style='" + btn + "'><i class='fas fa-images' style='" + ico + "color:#8b5cf6;'></i> تنزيل كصور (صفحة لكل صورة)</button>" +
 					"<button type='button' class='button uifont16' onclick='shareOpenInTab();' style='" + btn + "'><i class='fas fa-external-link-alt' style='" + ico + "color:#06b6d4;'></i> فتح التقرير في تبويب جديد</button>" +
 					"<button type='button' class='button uifont16' onclick='downloadReportHtml();' style='" + btn + "'><i class='fas fa-download' style='" + ico + "color:#3b82f6;'></i> تنزيل ملف HTML</button>" +
@@ -571,6 +572,131 @@ if ($allprevilage && isset($_SESSION)) {
 			});
 		}
 
+		// "نسخ للواتساب": put the report page image on the clipboard so it can be pasted
+		// straight into WhatsApp (Ctrl+V). Same A4 page images as "تنزيل كصور".
+		// The clipboard holds one image, so a multi-page report is copied one page per click.
+		// Image copy needs HTTPS (or localhost); on plain http the page images are shown
+		// so the user copies them with right-click > Copy image (long-press on phones).
+		var __waImgs = null, __waIdx = 0, __waPending = null;
+
+		function waReset() {
+			if (__waImgs) __waImgs.forEach(function(img) { URL.revokeObjectURL(img.url); });
+			__waImgs = null; __waIdx = 0; __waPending = null;
+		}
+
+		function waImages() {
+			if (__waImgs) return Promise.resolve(__waImgs);
+			if (__waPending) return __waPending;
+			var title = <?= json_encode(isset($sc_title) ? (string)$sc_title : '', JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?> || buildReportHtml().title;
+			__waPending = loadReportPdf().then(function() {
+				return ReportPdf.generate({ title: title, format: 'images' });
+			}).then(function(result) {
+				__waImgs = result.images;
+				ReportPdf.reportIssues(result.issues);
+				return __waImgs;
+			}).finally(function() { __waPending = null; });
+			return __waPending;
+		}
+
+		function waLabel(text, icon) {
+			return "<i class='" + (icon || 'fab fa-whatsapp') + "' style='width:22px;text-align:center;color:#25D366;'></i> " + text;
+		}
+
+		// Plain http (or clipboard refused): show the images inside the same share window,
+		// under the button, to copy by hand. No second window.
+		function waPreview(imgs, $b) {
+			var html =
+				"<div class='wa-preview' style='display:flex;flex-direction:column;gap:10px;text-align:right;'>" +
+					"<div style='font-size:13px;color:#1f4e5f;background:#e3edf0;border-radius:6px;padding:8px 10px;'>" +
+						"<i class='fas fa-mouse-pointer'></i> اضغط بزر الفأرة الأيمن على الصورة واختر <b>«نسخ الصورة»</b> ثم الصقها في واتساب (Ctrl+V)." +
+						"<br><i class='fas fa-mobile-alt'></i> على الجوال: اضغط مطولاً على الصورة ثم اختر نسخ." +
+					"</div>" +
+					"<div style='max-height:45vh;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:8px;padding-inline-end:4px;'>" +
+					imgs.map(function(img, i) {
+						return (imgs.length > 1 ? "<div style='font-size:12px;color:#6b7785;'>الصفحة " + (i + 1) + " من " + imgs.length + "</div>" : '') +
+							"<img src='" + img.url + "' alt='' style='display:block;width:100%;max-width:100%;box-sizing:border-box;border:1px solid #dfe3e8;border-radius:6px;'>";
+					}).join('') +
+					"</div>" +
+				"</div>";
+			$b.siblings('.wa-preview').remove();
+			$b.after(html);
+			// Keep the share window on screen now that it is taller
+			var $d = $b.closest('.ui-dialog');
+			if ($d.length) {
+				var w = Math.min(560, window.innerWidth - 20);
+				$d.css({ position: 'fixed', width: w + 'px', left: Math.max(10, (window.innerWidth - w) / 2) + 'px', top: '3vh' });
+			}
+		}
+
+		function shareCopyForWhatsapp(btnEl) {
+			var $b = $(btnEl);
+			if ($b.data('busy')) return;
+			$b.data('busy', 1);
+			$b.html(waLabel('جاري تجهيز الصورة...', 'fas fa-spinner fa-spin'));
+			var finish = function() { $b.data('busy', 0); };
+			// Try the clipboard wherever the API exists (https, localhost/127.0.0.1, the desktop
+			// app's CefSharp window, browsers set to treat the server as secure); fall back
+			// quietly to the images in this window when it is missing or refused.
+			var canClip = !!(navigator.clipboard && navigator.clipboard.write && window.ClipboardItem);
+			var fallback = function() {
+				waImages().then(function(imgs) {
+					waPreview(imgs, $b);
+					$b.html(waLabel('نسخ للواتساب'));
+				}).catch(function(err) {
+					console.error('Copy for WhatsApp:', err);
+					$b.html(waLabel('تعذر تجهيز الصورة', 'fas fa-times'));
+				}).finally(finish);
+			};
+			if (!canClip) { fallback(); return; }
+
+			var idx = __waIdx;
+			var pageBlob = function() {
+				return waImages().then(function(imgs) { return imgs[Math.min(idx, imgs.length - 1)].blob; });
+			};
+			// Write the image. First with the blob as a promise, so the copy stays inside the
+			// click (browser rule) while the image is drawn. Engines that only take a ready
+			// blob get a second try with the finished image.
+			var writeImage = function() {
+				var first;
+				try {
+					first = navigator.clipboard.write([new ClipboardItem({ 'image/png': pageBlob() })]);
+				} catch (e) {
+					first = Promise.reject(e);
+				}
+				var write = first.catch(function() {
+					return pageBlob().then(function(blob) {
+						return navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+					});
+				});
+				// Some hosts leave the write hanging: give up 6s after the image is ready
+				var stall = pageBlob().then(function() {
+					return new Promise(function(_, reject) {
+						setTimeout(function() { reject(new Error('clipboard write timed out')); }, 6000);
+					});
+				});
+				return Promise.race([write, stall]);
+			};
+
+			writeImage().then(function() {
+				var n = __waImgs.length, page = Math.min(idx, n - 1) + 1;
+				if (n === 1) {
+					$b.html(waLabel('تم النسخ — الصقها في واتساب (Ctrl+V)', 'fas fa-check'));
+					setTimeout(function() { if (!$b.data('busy')) $b.html(waLabel('نسخ للواتساب')); }, 5000);
+				} else if (page < n) {
+					__waIdx = page;
+					$b.html(waLabel('تم نسخ الصفحة ' + page + ' من ' + n + ' — الصقها ثم اضغط لنسخ الصفحة ' + (page + 1), 'fas fa-check'));
+				} else {
+					__waIdx = 0;
+					$b.html(waLabel('تم نسخ آخر صفحة (' + n + ' من ' + n + ') — اضغط للبدء من جديد', 'fas fa-check'));
+				}
+				finish();
+			}).catch(function(err) {
+				console.warn('Clipboard image refused, showing images instead:', err);
+				$b.data('busy', 0);
+				fallback();
+			});
+		}
+
 		function sharePdfOpen() {
 			if (__sharePdf) window.open(__sharePdf.url, '_blank');
 		}
@@ -598,6 +724,7 @@ if ($allprevilage && isset($_SESSION)) {
 					"</div>" +
 					(notes.length ? "<div style='font-size:12px;color:#8a3b00;background:#fff1e6;border-radius:6px;padding:6px 8px;text-align:right;'><i class='fas fa-exclamation-triangle'></i> " +
 						notes.slice(0, 5).map(esc).join('<br>') + "</div>" : '') +
+					"<button type='button' class='button uifont16 sharemenu-wabtn' onclick='shareCopyForWhatsapp(this);' style='" + btn + "'>" + waLabel('نسخ للواتساب') + "</button>" +
 					"<button type='button' class='button uifont16' onclick='sharePdfOpen();' style='" + btn + "'><i class='fas fa-external-link-alt' style='" + ico + "color:#06b6d4;'></i> فتح الملف (للطباعة أو الحفظ)</button>" +
 					"<button type='button' class='button uifont16' onclick='sharePdfDownload();' style='" + btn + "'><i class='fas fa-download' style='" + ico + "color:#3b82f6;'></i> تنزيل الملف ثم إرفاقه في واتساب أو البريد</button>" +
 					"<button type='button' class='button uifont16' onclick='shareDesktopMenu();' style='" + btn + "'><i class='fas fa-ellipsis-h' style='" + ico + "color:#6b7785;'></i> خيارات أخرى (صور / HTML / بريد)</button>" +
@@ -660,6 +787,7 @@ if ($allprevilage && isset($_SESSION)) {
 				var label = $btn.html();
 				$btn.html("<i class='fas fa-spinner fa-spin'></i> جاري تجهيز الملف...");
 				__shareReport = buildReportHtml();
+				waReset();
 				if (__sharePdf) URL.revokeObjectURL(__sharePdf.url);
 				__sharePdf = null;
 				var title = <?= json_encode(isset($sc_title) ? (string)$sc_title : '', JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?> || __shareReport.title;
