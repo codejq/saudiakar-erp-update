@@ -43,6 +43,7 @@ require '../arabicTools.class.hnt';
 include_once "amlakfunctions.hnt";
 require_once __DIR__ . '/receipt_components_store.hnt';
 require_once __DIR__ . '/deposit_settlement_helpers.hnt';
+require_once __DIR__ . '/owner_account_payment.hnt';
 require '../uCal.class.hnt';
 $dcal = new uCal;
 
@@ -140,6 +141,8 @@ if (isset($_POST['makepayemtsanad']) && $_POST['makepayemtsanad'] == '1') {
         $deliveryError = 'الإيراد أو العقار غير موجود.';
     } elseif (trim((string)$deliveryIncome[0]['tasfia']) !== '') {
         $deliveryError = 'تم تسليم هذا الإيراد مسبقاً.';
+    } elseif (($advanceBlock = ownerAdvanceBlockMessage($link, intval($deliveryIncome[0]['idaqar']))) !== '') {
+        $deliveryError = $advanceBlock;
     } else {
         $deliveryBreakdown = receiptDeliveryBreakdowns($link, $deliveryIncome, $deliveryProperty[0])[intval($deliveryIncome[0]['iderad'])];
         $deliveryExpenseIds = array_values(array_unique(array_filter(array_map('intval', explode(',', (string)($_POST['idmasrofarray'] ?? ''))))));
@@ -457,6 +460,13 @@ if ($row['hnt_dll_type']) {
 
 $idsubaqar = $row['idsubaqar'];
 $idaqar = $row['idaqar'];
+$owner_advance_block = trim((string)$row['tasfia']) === '' ? ownerAdvanceBlockMessage($link, intval($idaqar)) : '';
+if ($owner_advance_block !== '') {
+    echo "<div class='container-fluid py-3'><div class='alert alert-warning'><i class='bi bi-exclamation-triangle-fill me-1'></i>" . htmlspecialchars($owner_advance_block)
+        . "</div><a class='btn btn-warning' href='sanad_sarf.hnt?owner=" . intval($idaqar) . "'>فتح سند الصرف للمالك</a> <a class='btn btn-secondary' href='sendmony.hnt?idaqar=" . intval($idaqar) . "'>عودة</a></div>";
+    require('../../../foter.hnt');
+    exit;
+}
 
 // Get property details
 $sql = "SELECT * FROM amlak WHERE idaqar = '" . intval($idaqar) . "'";
@@ -966,17 +976,52 @@ if (!$is_ajax_request) {
 }
 </style>
 
-<div class="container-fluid py-3">
-    <!-- Back Button -->
-    <a href="sendmony.hnt?idaqar=<?= $idaqar ?>" class="back-btn-custom">
-        <i class="bi bi-arrow-right"></i>
-        العودة لقائمة المبالغ المستلمة
-    </a>
+<style>
+/* Visual layer (UI refactor): brand palette, flat cards. Markup, ids and scripts are unchanged. */
+.sd-page { --brand: #1f4e5f; --brand-dark: #163a47; --line: #dfe3e8; --soft: #f4f6f8; --tint: #e3edf0; --muted: #6b7785; }
+.sd-page .sd-head { background: var(--brand); color: #fff; border-radius: 8px; padding: .8rem 1.1rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.sd-page .sd-head h4 { font-size: 1.2rem; font-weight: 700; margin: 0; color: #fff; }
+.sd-page .sd-head .sd-sub { font-size: .85rem; opacity: .9; margin-top: .15rem; }
+.sd-page .sd-head .sd-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+.sd-page .settlement-card { background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: none; overflow: hidden; margin-bottom: 1rem; }
+.sd-page .sd-sec { background: var(--soft) !important; color: #1f2d3a !important; font-size: 1rem; font-weight: 700; border-bottom: 1px solid var(--line); border-radius: 0 !important; }
+.sd-page .sd-sec i { color: var(--brand); }
+.sd-page .payment-detail-table thead, .sd-page .expense-table thead { background: #eef2f5 !important; color: #3b4652 !important; }
+.sd-page .payment-detail-table thead th, .sd-page .expense-table thead th { color: #3b4652 !important; font-size: .8rem; font-weight: 700; padding: .55rem .6rem; white-space: nowrap; }
+.sd-page .payment-detail-table thead th i, .sd-page .expense-table thead th i { color: var(--muted); }
+.sd-page .payment-detail-table tbody td, .sd-page .expense-table tbody td { font-size: .88rem; padding: .5rem .6rem; }
+.sd-page .calc-table td { font-size: .9rem; padding: .55rem .8rem; border-color: #edf0f2; }
+.sd-page .calc-table td:last-child { direction: ltr; text-align: left; font-weight: 700; white-space: nowrap; }
+.sd-page .calc-table tr.subtotal-row td { background: var(--tint) !important; color: var(--brand-dark); }
+.sd-page .calc-table tr.total-row, .sd-page .calc-table tr.total-row td { background: var(--brand) !important; color: #fff !important; }
+.sd-page .form-section { background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: none; }
+.sd-page .form-group-custom label { font-size: .85rem; font-weight: 600; color: #3b4652; }
+.sd-page .info-badge-custom { background: var(--tint) !important; color: var(--brand-dark) !important; border: 1px solid #c9dbe1; font-weight: 600; font-size: .88rem; padding: .45rem .9rem; }
+.sd-page .info-badge-custom i { color: var(--brand); }
+.sd-page .btn-submit-payment { background: var(--brand) !important; border: 0; box-shadow: none; }
+.sd-page .btn-submit-payment:hover { background: var(--brand-dark) !important; transform: none; }
+.sd-page .btn-cancel { background: #fff !important; color: #b42318 !important; border: 1px solid #f1b3ad !important; box-shadow: none; }
+.sd-page .btn-cancel:hover { background: #fef3f2 !important; transform: none; }
+.sd-page .btn-select-expenses { background: var(--brand) !important; box-shadow: none; }
+.sd-page .btn-clear-expenses { background: #fff !important; color: #b42318 !important; border: 1px solid #f1b3ad !important; box-shadow: none; }
+.sd-page .btn-select-expenses:hover, .sd-page .btn-clear-expenses:hover { transform: none; }
+.sd-page .payment-method-card-sarf, .sd-page .money-source-card { border-radius: 8px; box-shadow: none; }
+.sd-page .payment-method-card-sarf.active { border-color: var(--brand) !important; background: var(--tint) !important; }
+.sd-page .money-source-card.active { border-color: var(--brand) !important; background: var(--tint) !important; }
+.sd-page .negative-amount { color: #b42318; }
+.sd-page .positive-amount { color: #067647; }
+@media print { .sd-page .sd-head .sd-actions { display: none !important; } }
+</style>
 
-    <!-- Page Header -->
-    <div class="section-header-custom">
-        <i class="bi bi-receipt" style="font-size: 1.5rem;"></i>
-        <h4 class="mb-0"><?= $sc_title ?></h4>
+<div class="container-fluid py-3 sd-page">
+    <div class="sd-head">
+        <div>
+            <h4><i class="bi bi-receipt me-2"></i><?= $sc_title ?></h4>
+            <div class="sd-sub">تحصيل رقم <?= intval($row['iderad']) ?><?= trim((string)($row['mostagername'] ?? '')) !== '' ? ' — المستأجر: ' . htmlspecialchars((string)$row['mostagername']) : '' ?></div>
+        </div>
+        <div class="sd-actions">
+            <a href="sendmony.hnt?idaqar=<?= $idaqar ?>" class="btn btn-outline-light btn-sm"><i class="bi bi-arrow-right me-1"></i>العودة لقائمة المبالغ المستلمة</a>
+        </div>
     </div>
 
     <!-- Payment Details Table -->
@@ -1027,7 +1072,7 @@ if (!$is_ajax_request) {
         <!-- Left Column: Calculation Breakdown -->
         <div class="col-lg-8">
             <div class="settlement-card">
-                <h5 class="p-3 mb-0" style="background: linear-gradient(135deg, #0891b2 0%, #0e7490 100%); color: white; border-radius: 8px 8px 0 0;">
+                <h5 class="p-3 mb-0 sd-sec">
                     <i class="bi bi-calculator me-2"></i>
                     بيان التصفية التفصيلي
                 </h5>
@@ -1422,10 +1467,10 @@ if (!$is_ajax_request) {
         <!-- Right Column: Expenses Selection -->
         <div class="col-lg-4">
             <div class="settlement-card">
-                <h5 class="p-3 mb-0" style="background: linear-gradient(135deg, #189c2aff 0%, #066d96ff 100%); color: white; border-radius: 8px 8px 0 0;">
+                <h5 class="p-3 mb-0 sd-sec">
                     <i class="bi bi-list-check me-2"></i>
                     اختيار المصروفات
-                    <span class="d-block mt-1" style="font-size:0.78rem; font-weight:400; opacity:0.85;">
+                    <span class="d-block mt-1 text-muted" style="font-size:0.78rem; font-weight:400;">
                         <i class="bi bi-info-circle me-1"></i>تظهر هنا فقط المصروفات التي دفعها المكتب
                     </span>
                 </h5>

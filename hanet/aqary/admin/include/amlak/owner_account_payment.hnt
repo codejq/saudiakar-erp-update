@@ -1,0 +1,243 @@
+<?php
+/**
+ * Payments on account to a property owner, made from sanad_sarf.hnt.
+ *
+ * A payment on account is a sanadsarf row with qayedtype 3 (from cash) or 4 (from bank),
+ * iderad = 0 and tasfia = '' until the property is settled. The balance uses the same split
+ * as the delivery pages (receiptDeliveryBreakdowns): rent VAT the office files, commission,
+ * services, water and insurance rules, office fee, office-paid property expenses and insurance
+ * damages owed to the owner. Earlier open payments on account are subtracted.
+ *
+ * A payment that clears the whole balance settles the property like the old screen: the open
+ * income, expenses and payments on account get one settlement mark. The accounting sync
+ * (transfer_sync.hnt) then posts the fee and the deducted expenses with that last voucher.
+ *
+ * While a property has open payments on account, the per-receipt delivery pages refuse to
+ * deliver it (their entries cannot see the advance); the settlement is finished here.
+ */
+require_once __DIR__ . '/receipt_components_store.hnt';
+require_once __DIR__ . '/deposit_settlement_helpers.hnt';
+
+/** Open payments on account of one property. */
+function ownerAdvanceRows($link, int $propertyId, bool $lock = false): array {
+    if ($propertyId <= 0) return [];
+    return receiptCommissionRows($link, "SELECT sanadid, sanadate, amount, bayan, mostafeed, qayedtype, accounting_entry_id
+        FROM sanadsarf WHERE aqarid=? AND iderad=0 AND qayedtype IN (3,4) AND tasfia='' ORDER BY sanadid" . ($lock ? ' FOR UPDATE' : ''), [$propertyId]);
+}
+
+function ownerAdvanceTotal($link, int $propertyId): float {
+    return round(array_sum(array_column(ownerAdvanceRows($link, $propertyId), 'amount')), 2);
+}
+
+/** Message for the delivery pages; empty when the property has no open payment on account. */
+function ownerAdvanceBlockMessage($link, int $propertyId): string {
+    $rows = ownerAdvanceRows($link, $propertyId);
+    if (!$rows) return '';
+    return 'للمالك دفعات تحت الحساب غير مصفاة (' . count($rows) . ' سند بمبلغ ' . number_format(array_sum(array_column($rows, 'amount')), 2)
+        . '). أكمل تسليم هذا العقار من شاشة سند الصرف ← صرف للمالك حتى تُخصم هذه الدفعات ولا يتكرر الصرف.';
+}
+
+function ownerAccountProperty($link, int $propertyId, bool $lock = false): ?array {
+    if ($propertyId <= 0) return null;
+    $row = receiptCommissionRows($link, 'SELECT * FROM amlak WHERE idaqar=?' . ($lock ? ' FOR UPDATE' : ''), [$propertyId]);
+    return $row ? $row[0] : null;
+}
+
+function ownerAccountOfficeOwned(array $property): bool {
+    return ($property['rent_income_to'] ?? 'owner') === 'office';
+}
+
+/**
+ * Everything the owner is owed today for one property, in money (2 decimals).
+ * available = owner net of open receipts + insurance damages - office-paid expenses - open payments on account
+ */
+function ownerAccountBalance($link, array $property, bool $lock = false): array {
+    $propertyId = (int)$property['idaqar'];
+    $lockSql = $lock ? ' FOR UPDATE' : '';
+    $income = receiptCommissionRows($link, "SELECT * FROM eradat WHERE idaqar=? AND tasfia='' ORDER BY paymentdate, iderad" . $lockSql, [$propertyId]);
+    $breakdowns = receiptDeliveryBreakdowns($link, $income, $property);
+    $receipts = [];
+    $totals = ['collected' => 0.0, 'office_part' => 0.0, 'office_vat' => 0.0, 'fee' => 0.0, 'owner_net' => 0.0];
+    $warnings = 0;
+    foreach ($income as $row) {
+        $b = $breakdowns[(int)$row['iderad']];
+        $amount = round((float)$row['amount'], 2);
+        $fee = round((float)$b['fee'], 2);
+        $officeVat = round((float)$b['office_vat'], 2);
+        $net = round((float)$b['owner_net'], 2);
+        // Commission, its VAT, services and the water/insurance that stay with the office.
+        $officePart = round($amount - $net - $fee - $officeVat, 2);
+        if ($b['warnings']) $warnings++;
+        $receipts[] = [
+            'iderad' => (int)$row['iderad'], 'sanad' => (int)$row['sanadrakam'], 'date' => (int)$row['paymentdate'],
+            'description' => (string)$row['pymentdesription'], 'tenant' => (string)$row['mostagername'],
+            'amount' => $amount, 'office_part' => $officePart, 'office_vat' => $officeVat, 'fee' => $fee, 'owner_net' => $net,
+            'mode' => $b['mode'], 'warnings' => array_values($b['warnings']), 'row' => $row, 'breakdown' => $b,
+        ];
+        $totals['collected'] += $amount;
+        $totals['office_part'] += $officePart;
+        $totals['office_vat'] += $officeVat;
+        $totals['fee'] += $fee;
+        $totals['owner_net'] += $net;
+    }
+    $expenses = receiptCommissionRows($link, "SELECT idmasrof, amount, payeddue, payeddate FROM masrofat
+        WHERE idaqar=? AND fund_source=0 AND tasfia='' ORDER BY payeddate, idmasrof" . $lockSql, [$propertyId]);
+    $advances = ownerAdvanceRows($link, $propertyId, $lock);
+    $credits = depositPendingOwnerCredits($link, $propertyId, $lock);
+    foreach ($totals as $key => $value) $totals[$key] = round($value, 2);
+    $totals['expenses'] = round(array_sum(array_column($expenses, 'amount')), 2);
+    $totals['advances'] = round(array_sum(array_column($advances, 'amount')), 2);
+    $totals['credits'] = depositCreditsTotal($credits);
+    $totals['available'] = round($totals['owner_net'] + $totals['credits'] - $totals['expenses'] - $totals['advances'], 2);
+    return ['property' => $property, 'receipts' => $receipts, 'expenses' => $expenses, 'advances' => $advances,
+        'credits' => $credits, 'totals' => $totals, 'warnings' => $warnings];
+}
+
+/** Balance as JSON for the screen (no raw rows). */
+function ownerAccountBalanceView($link, array $property): array {
+    $balance = ownerAccountBalance($link, $property);
+    $water = ($property['addwaterto'] ?? '') === 'malek' ? 'المالك' : 'المكتب';
+    $insurance = ($property['addtameento'] ?? '') === 'malek' ? 'المالك' : 'المكتب';
+    return [
+        'success' => true,
+        'property' => [
+            'id' => (int)$property['idaqar'], 'name' => (string)$property['aqarname'], 'owner' => trim((string)($property['ownername'] ?? '')),
+            'rate' => receiptOfficeRate($property['persentage'] ?? 0),
+            'vat_filed_by' => ($property['rent_vat_filed_by'] ?? 'office') === 'owner' ? 'المالك' : 'المكتب',
+            'water_to' => $water, 'insurance_to' => $insurance, 'office_owned' => ownerAccountOfficeOwned($property),
+        ],
+        'receipts' => array_map(function ($r) {
+            return ['iderad' => $r['iderad'], 'sanad' => $r['sanad'], 'date' => $r['date'] ? date('Y-m-d', $r['date']) : '',
+                'description' => $r['description'], 'tenant' => $r['tenant'], 'amount' => $r['amount'], 'office_part' => $r['office_part'],
+                'office_vat' => $r['office_vat'], 'fee' => $r['fee'], 'owner_net' => $r['owner_net'], 'warnings' => $r['warnings']];
+        }, $balance['receipts']),
+        'expenses' => array_map(function ($e) {
+            return ['id' => (int)$e['idmasrof'], 'date' => $e['payeddate'] ? date('Y-m-d', (int)$e['payeddate']) : '',
+                'description' => str_replace('+', ' بدون ', (string)$e['payeddue']), 'amount' => round((float)$e['amount'], 2)];
+        }, $balance['expenses']),
+        'advances' => array_map(function ($a) {
+            return ['id' => (int)$a['sanadid'], 'date' => $a['sanadate'] ? date('Y-m-d', (int)$a['sanadate']) : '',
+                'description' => (string)$a['bayan'], 'beneficiary' => (string)$a['mostafeed'], 'amount' => round((float)$a['amount'], 2)];
+        }, $balance['advances']),
+        'credits' => array_map(function ($c) {
+            return ['id' => (int)$c['settlement_id'], 'tenant' => (string)$c['tenant_name'], 'amount' => round((float)$c['owner_credit'], 2)];
+        }, $balance['credits']),
+        'totals' => $balance['totals'],
+        'warnings' => $balance['warnings'],
+    ];
+}
+
+function ownerAccountSettlementMarker($link, int $propertyId): string {
+    $marker = time();
+    while (receiptCommissionRows($link, 'SELECT 1 FROM sanadsarf WHERE tasfia=? AND aqarid=? UNION ALL SELECT 1 FROM eradat WHERE tasfia=? AND idaqar=? LIMIT 1',
+        [(string)$marker, $propertyId, (string)$marker, $propertyId])) {
+        $marker++;
+    }
+    return (string)$marker;
+}
+
+/**
+ * Record a payment on account. $data: property_id, movement (3|4), amount, date (timestamp),
+ * bayan, note, mostafeed, mowazaf, bankid, payment_type, checkrakam, checkdate, checkbank, formuid.
+ * Returns ['success', 'message', 'sanad_id', 'closed', 'remaining'].
+ */
+function ownerAccountPay($link, array $data): array {
+    $propertyId = (int)($data['property_id'] ?? 0);
+    $movement = (int)($data['movement'] ?? 0);
+    $amount = round((float)($data['amount'] ?? 0), 2);
+    $formUid = substr(preg_replace('/[^a-zA-Z0-9_-]/', '', (string)($data['formuid'] ?? '')), 0, 120);
+    if (!in_array($movement, [3, 4], true)) return ['success' => false, 'message' => 'نوع الحركة غير صحيح.'];
+    if ($amount < 0.01) return ['success' => false, 'message' => 'أدخل مبلغاً صحيحاً.'];
+    if ((int)($data['date'] ?? 0) <= 0) return ['success' => false, 'message' => 'تاريخ الصرف غير صحيح.'];
+    if ($formUid !== '') {
+        $existing = receiptCommissionRows($link, 'SELECT sanadid, tasfia FROM sanadsarf WHERE formuid=? LIMIT 1', [$formUid]);
+        if ($existing) return ['success' => true, 'duplicate' => true, 'message' => 'تم حفظ هذا السند مسبقاً ولم يتكرر.',
+            'sanad_id' => (int)$existing[0]['sanadid'], 'closed' => trim((string)$existing[0]['tasfia']) !== '', 'remaining' => 0];
+    }
+    $bankId = 0;
+    if ($movement === 4 && (int)($data['bankid'] ?? 0) > 0) {
+        $bank = receiptCommissionRows($link, 'SELECT id FROM bankacounts WHERE ownerid2=0 AND id=?', [(int)$data['bankid']]);
+        if (!$bank) return ['success' => false, 'message' => 'الحساب البنكي المحدد غير متاح.'];
+        $bankId = (int)$bank[0]['id'];
+    }
+    $paymentType = $movement === 3 ? 1 : (in_array((int)($data['payment_type'] ?? 4), [2, 4, 5], true) ? (int)$data['payment_type'] : 4);
+
+    $link->begin_transaction();
+    try {
+        // Locking the property row serialises payments and deliveries of the same property.
+        $property = ownerAccountProperty($link, $propertyId, true);
+        if (!$property) throw new RuntimeException('اختر العقار.');
+        if (ownerAccountOfficeOwned($property)) throw new RuntimeException('إيجار هذا العقار للمكتب؛ لا يوجد صرف لمالك.');
+        $balance = ownerAccountBalance($link, $property, true);
+        $available = $balance['totals']['available'];
+        if ($available < 0.01) throw new RuntimeException('لا يوجد رصيد مستحق للمالك في هذا العقار.');
+        if ($amount > $available + 0.01) {
+            throw new RuntimeException('المبلغ أكبر من الرصيد المستحق للمالك (' . number_format($available, 2) . ').');
+        }
+        $closing = abs($available - $amount) <= 0.01;
+        if ($closing) $amount = $available;
+        $remaining = $closing ? 0.0 : round($available - $amount, 2);
+
+        $t = $balance['totals'];
+        $breakdown = '<table class="calc-table">'
+            . '<tr><td>صافي المالك من التحصيلات غير المسلمة</td><td>' . number_format($t['owner_net'], 2) . '</td></tr>'
+            . ($t['credits'] > 0 ? '<tr><td>تلفيات من تأمين المستأجرين</td><td>' . number_format($t['credits'], 2) . '</td></tr>' : '')
+            . ($t['expenses'] > 0 ? '<tr><td>مصروفات العقار المدفوعة من المكتب</td><td>-' . number_format($t['expenses'], 2) . '</td></tr>' : '')
+            . ($t['advances'] > 0 ? '<tr><td>دفعات تحت الحساب سابقة</td><td>-' . number_format($t['advances'], 2) . '</td></tr>' : '')
+            . '<tr><td>الرصيد قبل هذا السند</td><td>' . number_format($available, 2) . '</td></tr>'
+            . '<tr><td>هذا السند</td><td>' . number_format($amount, 2) . '</td></tr>'
+            . '<tr><td>' . ($closing ? 'تمت تصفية العقار' : 'الرصيد المتبقي للمالك') . '</td><td>' . number_format($remaining, 2) . '</td></tr></table>';
+        $expenseIds = array_map('intval', array_column($balance['expenses'], 'idmasrof'));
+        $expenseCsv = '';
+        foreach ($expenseIds as $expenseId) {
+            $next = $expenseCsv === '' ? (string)$expenseId : $expenseCsv . ',' . $expenseId;
+            if (strlen($next) > 500) break;
+            $expenseCsv = $next;
+        }
+        $date = (int)$data['date'];
+        $cut = function ($value, $length) { return mb_substr(trim((string)$value), 0, $length, 'UTF-8'); };
+        receiptCommissionQuery($link, "INSERT INTO sanadsarf SET sanadate=?, aqarid=?, amount=?, bayan=?, note=?, mostafeed=?, qayedtype=?, mowazaf=?,
+            extradata=?, checkrakam=?, checkdate=?, checkbank=?, tasfia='', formuid=?, idsubaqar=0, iderad=0, masrofatarray=?,
+            payment_type=?, bankid=?, money_source=0, money_received_date=?, money_actual_date=?", [
+            $date, $propertyId, number_format($amount, 2, '.', ''), $cut($data['bayan'] ?? '', 245), $cut($data['note'] ?? '', 245),
+            $cut($data['mostafeed'] ?? '', 245), $movement, $cut($data['mowazaf'] ?? '', 245), $breakdown,
+            $cut($data['checkrakam'] ?? '', 50), $cut($data['checkdate'] ?? '', 50), $cut($data['checkbank'] ?? '', 50),
+            $formUid, $closing ? $expenseCsv : '', $paymentType, $bankId, $date, $date,
+        ])->close();
+        $voucherId = (int)$link->insert_id;
+        if ($voucherId <= 0) throw new RuntimeException('تعذر حفظ السند.');
+
+        if ($closing) {
+            $marker = ownerAccountSettlementMarker($link, $propertyId);
+            $uid = $formUid !== '' ? $formUid : 'owner-' . $voucherId;
+            foreach ($balance['receipts'] as $receipt) {
+                $q = receiptCommissionQuery($link, "UPDATE eradat SET tasfia=?, formuid=? WHERE iderad=? AND idaqar=? AND tasfia=''", [$marker, $uid, $receipt['iderad'], $propertyId]);
+                $changed = $q->affected_rows;
+                $q->close();
+                if ($changed !== 1) throw new RuntimeException('تغير التحصيل رقم ' . $receipt['iderad'] . ' أثناء الحفظ. أعد المحاولة.');
+                receiptKeepDeliveredComponents($link, $receipt['row'], $receipt['breakdown']);
+            }
+            if ($expenseIds) {
+                $q = receiptCommissionQuery($link, "UPDATE masrofat SET tasfia=?, formuid=? WHERE idaqar=? AND fund_source=0 AND tasfia='' AND idmasrof IN ("
+                    . implode(',', $expenseIds) . ')', [$marker, $uid, $propertyId]);
+                $changed = $q->affected_rows;
+                $q->close();
+                if ($changed !== count($expenseIds)) throw new RuntimeException('تغيرت مصروفات العقار أثناء الحفظ. أعد المحاولة.');
+            }
+            $voucherIds = array_merge(array_map('intval', array_column($balance['advances'], 'sanadid')), [$voucherId]);
+            $q = receiptCommissionQuery($link, "UPDATE sanadsarf SET tasfia=? WHERE aqarid=? AND iderad=0 AND qayedtype IN (3,4) AND tasfia='' AND sanadid IN ("
+                . implode(',', $voucherIds) . ')', [$marker, $propertyId]);
+            $changed = $q->affected_rows;
+            $q->close();
+            if ($changed !== count($voucherIds)) throw new RuntimeException('تغيرت الدفعات السابقة أثناء الحفظ. أعد المحاولة.');
+            if ($balance['credits']) depositMarkOwnerCredits($link, $balance['credits'], $voucherId);
+        }
+        $link->commit();
+        return ['success' => true, 'message' => $closing ? 'تم حفظ السند وتصفية العقار.' : 'تم حفظ الدفعة تحت الحساب.',
+            'sanad_id' => $voucherId, 'closed' => $closing, 'remaining' => $remaining];
+    } catch (Throwable $error) {
+        $link->rollback();
+        if (!$error instanceof RuntimeException) error_log('Owner account payment: ' . $error->getMessage());
+        return ['success' => false, 'message' => $error instanceof RuntimeException ? $error->getMessage() : 'تعذر حفظ السند.'];
+    }
+}

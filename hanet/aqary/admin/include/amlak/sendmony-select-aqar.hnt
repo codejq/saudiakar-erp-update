@@ -1,0 +1,231 @@
+<?php
+// Set page variables
+$sc_title = "اختيار العقار لتسليم المبالغ";
+$sc_id = "136";
+
+// Include authentication and database
+include_once "../../../nocash.hnt";
+include_once "../../../header.hnt";
+
+// Include required files
+require '../arabicTools.class.hnt';
+include_once "amlakfunctions.hnt";
+
+// Get properties with pending payments (unsettled revenues)
+$sql_pending = "SELECT amlak.idaqar, amlak.aqarname, COUNT(eradat.idaqar) as pending_count
+                FROM amlak
+                LEFT JOIN eradat ON amlak.idaqar = eradat.idaqar
+                WHERE eradat.tasfia = ''
+                GROUP BY eradat.idaqar
+                ORDER BY amlak.aqarname";
+
+$result_pending = mysql_query($sql_pending, $link);
+$pending_properties = array();
+$processed_ids = array(0);
+
+while ($row = mysql_fetch_array($result_pending)) {
+    $pending_properties[] = $row;
+    $processed_ids[] = $row['idaqar'];
+}
+
+// Get properties with all payments settled
+$ids_string = implode(', ', $processed_ids);
+$sql_settled = "SELECT idaqar, aqarname FROM amlak
+                WHERE idaqar NOT IN ({$ids_string})
+                ORDER BY aqarname";
+
+$result_settled = mysql_query($sql_settled, $link);
+$settled_properties = array();
+
+while ($row = mysql_fetch_array($result_settled)) {
+    $settled_properties[] = $row;
+}
+
+$pending_count = count($pending_properties);
+$settled_count = count($settled_properties);
+$total_count = $pending_count + $settled_count;
+// Extra figures for the list (read only): collected amount, oldest receipt, open payments on account.
+$pending_amounts = array();
+$amountResult = mysql_query("SELECT idaqar, SUM(amount) AS total, MIN(paymentdate) AS oldest FROM eradat WHERE tasfia='' GROUP BY idaqar", $link);
+while ($amountResult && ($amountRow = mysql_fetch_assoc($amountResult))) $pending_amounts[intval($amountRow['idaqar'])] = $amountRow;
+$pending_advances = array();
+$advanceResult = mysql_query("SELECT aqarid, SUM(amount) AS total FROM sanadsarf WHERE iderad=0 AND qayedtype IN (3,4) AND tasfia='' GROUP BY aqarid", $link);
+while ($advanceResult && ($advanceRow = mysql_fetch_assoc($advanceResult))) $pending_advances[intval($advanceRow['aqarid'])] = floatval($advanceRow['total']);
+$pending_total = 0;
+foreach ($pending_properties as $property) $pending_total += floatval($pending_amounts[intval($property['idaqar'])]['total'] ?? 0);
+?>
+
+<style>
+.sa-page { --brand: #1f4e5f; --brand-dark: #163a47; --line: #dfe3e8; --soft: #f4f6f8; --tint: #e3edf0; --muted: #6b7785; }
+.sa-page .sa-head { background: var(--brand); color: #fff; border-radius: 8px; padding: .8rem 1.1rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.sa-page .sa-head h4 { font-size: 1.2rem; font-weight: 700; margin: 0; color: #fff; }
+.sa-page .sa-head .sa-sub { font-size: .85rem; opacity: .9; margin-top: .15rem; }
+.sa-page .sa-head .sa-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+.sa-page .sa-card { background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+.sa-page .sa-stat { padding: .8rem 1rem; display: flex; align-items: center; gap: .8rem; height: 100%; }
+.sa-page .sa-stat .ic { width: 42px; height: 42px; border-radius: 10px; background: var(--tint); color: var(--brand); display: flex; align-items: center; justify-content: center; font-size: 1.25rem; flex: 0 0 auto; }
+.sa-page .sa-stat.warn .ic { background: #fef0c7; color: #b54708; }
+.sa-page .sa-stat.ok .ic { background: #dcfae6; color: #067647; }
+.sa-page .sa-stat .v { font-size: 1.35rem; font-weight: 800; color: #1f2d3a; line-height: 1.1; direction: ltr; text-align: right; }
+.sa-page .sa-stat .l { font-size: .8rem; color: var(--muted); }
+.sa-page .sa-toolbar { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; padding: .7rem 1rem; border-bottom: 1px solid #edf0f2; }
+.sa-page .sa-toolbar h6 { margin: 0; font-weight: 700; color: #1f2d3a; }
+.sa-page .sa-toolbar .sa-search { flex: 1 1 240px; max-width: 380px; height: 38px; margin-inline-start: auto; }
+.sa-page .sa-toolbar .sa-info { font-size: .82rem; color: var(--muted); }
+.sa-page .sa-table { margin: 0; }
+.sa-page .sa-table thead th { background: var(--soft); color: #3b4652; font-size: .8rem; font-weight: 700; white-space: nowrap; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 1; }
+.sa-page .sa-table td { font-size: .88rem; padding: .45rem .6rem; vertical-align: middle; }
+.sa-page .sa-table .sa-n { color: #8a96a3; width: 48px; }
+.sa-page .sa-table .sa-amt { text-align: left; white-space: nowrap; direction: ltr; font-weight: 700; }
+.sa-page .sa-table .sa-cnt { display: inline-block; min-width: 2rem; text-align: center; background: #fef3f2; color: #b42318; border-radius: 999px; padding: .05rem .5rem; font-size: .8rem; font-weight: 700; }
+.sa-page .sa-table .sa-adv { display: inline-block; background: #fef0c7; color: #b54708; border-radius: 4px; padding: .05rem .45rem; font-size: .76rem; font-weight: 600; }
+.sa-page .sa-table tbody tr { cursor: pointer; }
+.sa-page .sa-table tfoot td { background: var(--soft); font-weight: 800; border-top: 2px solid var(--line); }
+.sa-page .sa-scroll { max-height: 65vh; overflow: auto; }
+.sa-page .sa-ok { display: inline-block; background: #dcfae6; color: #067647; border-radius: 999px; padding: .1rem .6rem; font-size: .8rem; font-weight: 600; }
+.sa-page .sa-done-btn { background: #067647; border-color: #067647; }
+.sa-page .sa-done-btn:hover { background: #05603a; border-color: #05603a; }
+.sa-page .sa-done tbody tr { background: #f6fef9; }
+</style>
+
+<div class="container-fluid py-3 sa-page">
+    <div class="sa-head">
+        <div>
+            <h4><i class="bi bi-building-check me-2"></i><?= $sc_title ?></h4>
+            <div class="sa-sub">اختر العقار لعرض تحصيلاته غير المسلمة وتسليمها للمالك</div>
+        </div>
+        <div class="sa-actions">
+            <a href="/aqary/admin/sendmonytoowner.hnt" class="btn btn-outline-light btn-sm"><i class="bi bi-arrow-right me-1"></i>طرق التسليم</a>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-6 col-lg-3"><div class="sa-card sa-stat warn"><span class="ic"><i class="bi bi-exclamation-circle"></i></span><div><div class="v"><?= $pending_count ?></div><div class="l">عقارات بها مبالغ معلقة</div></div></div></div>
+        <div class="col-6 col-lg-3"><div class="sa-card sa-stat"><span class="ic"><i class="bi bi-cash-stack"></i></span><div><div class="v"><?= number_format($pending_total, 2) ?></div><div class="l">إجمالي المحصل غير المسلم (<?= $myomla ?>)</div></div></div></div>
+        <div class="col-6 col-lg-3"><div class="sa-card sa-stat ok"><span class="ic"><i class="bi bi-check-circle"></i></span><div><div class="v"><?= $settled_count ?></div><div class="l">عقارات مسددة بالكامل</div></div></div></div>
+        <div class="col-6 col-lg-3"><div class="sa-card sa-stat"><span class="ic"><i class="bi bi-buildings"></i></span><div><div class="v"><?= $total_count ?></div><div class="l">إجمالي العقارات</div></div></div></div>
+    </div>
+
+    <?php if ($pending_count > 0) { ?>
+    <div class="sa-card mb-3">
+        <div class="sa-toolbar">
+            <h6><i class="bi bi-exclamation-triangle-fill text-warning me-1"></i>عقارات بها مبالغ معلقة تحتاج للتسليم</h6>
+            <span class="sa-info" id="saInfo"></span>
+            <input type="search" class="form-control sa-search" id="saSearch" placeholder="ابحث باسم العقار...">
+        </div>
+        <div class="table-responsive sa-scroll">
+            <table class="table table-hover table-striped sa-table" id="saTable">
+                <thead>
+                    <tr>
+                        <th class="sa-n">م</th>
+                        <th>العقار</th>
+                        <th>التحصيلات المعلقة</th>
+                        <th class="sa-amt">المحصل (<?= $myomla ?>)</th>
+                        <th>أقدم تحصيل</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                <?php $i = 0; foreach ($pending_properties as $property) { $i++;
+                    $pid = intval($property['idaqar']);
+                    $amount = floatval($pending_amounts[$pid]['total'] ?? 0);
+                    $oldest = intval($pending_amounts[$pid]['oldest'] ?? 0);
+                    $advance = $pending_advances[$pid] ?? 0; ?>
+                    <tr data-href="sendmony.hnt?idaqar=<?= $property['idaqar'] ?>" data-search="<?= htmlspecialchars(mb_strtolower((string)$property['aqarname'], 'UTF-8')) ?>" data-total="<?= $amount ?>">
+                        <td class="sa-n"><?= $i ?></td>
+                        <td>
+                            <a href="sendmony.hnt?idaqar=<?= $property['idaqar'] ?>" class="fw-semibold text-decoration-none"><?= htmlspecialchars($property['aqarname']) ?></a>
+                            <?php if ($advance > 0) { ?><span class="sa-adv ms-1" title="أكمل تسليمه من صرف من رصيد المالك">دفعات تحت الحساب <?= number_format($advance, 2) ?></span><?php } ?>
+                        </td>
+                        <td><span class="sa-cnt"><?= $property['pending_count'] ?></span></td>
+                        <td class="sa-amt"><?= number_format($amount, 2) ?></td>
+                        <td><?= $oldest ? date('Y-m-d', $oldest) : '<span class="text-muted">—</span>' ?></td>
+                        <td class="text-end"><a href="sendmony.hnt?idaqar=<?= $property['idaqar'] ?>" class="btn btn-sm btn-outline-primary">تسليم التحصيلات<i class="bi bi-arrow-left ms-1"></i></a></td>
+                    </tr>
+                <?php } ?>
+                </tbody>
+                <tfoot>
+                    <tr><td colspan="3">الإجمالي</td><td class="sa-amt" id="saSum"><?= number_format($pending_total, 2) ?></td><td colspan="2"></td></tr>
+                </tfoot>
+            </table>
+        </div>
+    </div>
+    <?php } ?>
+
+    <?php if ($settled_count > 0) { ?>
+    <div class="sa-card">
+        <div class="sa-toolbar">
+            <h6><i class="bi bi-check-circle-fill text-success me-1"></i>عقارات مسددة بالكامل <span class="text-muted fw-normal">(<?= $settled_count ?>)</span></h6>
+            <input type="search" class="form-control sa-search" id="saSearchDone" placeholder="ابحث باسم العقار...">
+        </div>
+        <div class="table-responsive sa-scroll">
+            <table class="table table-hover sa-table sa-done" id="saDone">
+                <thead>
+                    <tr>
+                        <th class="sa-n">م</th>
+                        <th>العقار</th>
+                        <th>الحالة</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                <?php $j = 0; foreach ($settled_properties as $property) { $j++; ?>
+                    <tr data-href="sendmony.hnt?idaqar=<?= $property['idaqar'] ?>" data-search="<?= htmlspecialchars(mb_strtolower((string)$property['aqarname'], 'UTF-8')) ?>">
+                        <td class="sa-n"><?= $j ?></td>
+                        <td><a href="sendmony.hnt?idaqar=<?= $property['idaqar'] ?>" class="fw-semibold text-decoration-none text-body"><?= htmlspecialchars($property['aqarname']) ?></a></td>
+                        <td><span class="sa-ok"><i class="bi bi-check-circle-fill me-1"></i>لا توجد مبالغ معلقة</span></td>
+                        <td class="text-end"><a href="sendmony.hnt?idaqar=<?= $property['idaqar'] ?>" class="btn btn-sm btn-success sa-done-btn"><i class="bi bi-check2-all me-1"></i>تم التسليم بالكامل</a></td>
+                    </tr>
+                <?php } ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+    <?php } ?>
+
+    <?php if ($pending_count == 0 && $settled_count == 0) { ?>
+    <div class="sa-card text-center text-muted p-5">
+        <i class="bi bi-buildings d-block mb-2" style="font-size: 2rem;"></i>
+        <h5>لا توجد عقارات مسجلة</h5>
+        <p class="mb-0">يرجى إضافة عقارات أولاً</p>
+    </div>
+    <?php } ?>
+</div>
+
+<script>
+(function () {
+    var table = document.getElementById('saTable');
+    if (table) {
+        var rows = Array.prototype.slice.call(table.tBodies[0].rows);
+        var search = document.getElementById('saSearch'), info = document.getElementById('saInfo'), sum = document.getElementById('saSum');
+        var apply = function () {
+            var term = search.value.trim().toLowerCase(), shown = 0, total = 0;
+            rows.forEach(function (r) {
+                var ok = !term || r.dataset.search.indexOf(term) !== -1;
+                r.style.display = ok ? '' : 'none';
+                if (ok) { shown++; total += +r.dataset.total; }
+            });
+            info.textContent = shown + ' من ' + rows.length + ' عقار';
+            sum.textContent = total.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        };
+        search.addEventListener('input', apply);
+        rows.forEach(function (r) {
+            r.addEventListener('click', function (e) { if (!e.target.closest('a')) window.location.href = r.dataset.href; });
+        });
+        apply();
+    }
+    var done = document.getElementById('saDone');
+    if (done) {
+        var doneRows = Array.prototype.slice.call(done.tBodies[0].rows);
+        document.getElementById('saSearchDone').addEventListener('input', function () {
+            var term = this.value.trim().toLowerCase();
+            doneRows.forEach(function (r) { r.style.display = !term || r.dataset.search.indexOf(term) !== -1 ? '' : 'none'; });
+        });
+        doneRows.forEach(function (r) {
+            r.addEventListener('click', function (e) { if (!e.target.closest('a')) window.location.href = r.dataset.href; });
+        });
+    }
+})();
+</script>
+
+<?php require('../../../foter.hnt'); ?>

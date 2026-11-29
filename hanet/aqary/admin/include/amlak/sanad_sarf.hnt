@@ -4,22 +4,36 @@ $sc_title = "إصدار سند صرف";
 $sc_id = "54";
 $ajax_request = isset($_REQUEST['ajax']) ? intval($_REQUEST['ajax']) : 0;
 
- if($ajax_request == 1) {
-     include_once "../../../reqloginajax.hnt";
- }
-else{
-$_SERVER['HTTP_REFERER'] = "reports.hnt";
-include_once "../../../header.hnt";
-
-
+if ($ajax_request == 1) {
+    include_once "../../../reqloginajax.hnt";
+} else {
+    $_SERVER['HTTP_REFERER'] = "reports.hnt";
+    include_once "../../../header.hnt";
 }
-
 
 // Include required files
 require '../uCal.class.hnt';
 require '../arabicTools.class.hnt';
+require_once __DIR__ . '/owner_account_payment.hnt';
+require_once __DIR__ . '/expense_payment_voucher_helpers.hnt';
 $dcal = new uCal();
 
+/** d/m/Y; a year below 1700 is Hijri. 0 when the date is not complete. */
+function sanadSarfDate($input, $dcal) {
+    $parts = explode("/", trim((string)$input));
+    if (count($parts) != 3 || !intval($parts[0]) || !intval($parts[1]) || !intval($parts[2])) return 0;
+    if ($parts[2] < 1700) {
+        $converted = $dcal->u2g($parts[0], $parts[1], $parts[2]);
+        $parts = array($converted['day'], $converted['month'], $converted['year']);
+    }
+    return mktime(0, 0, 0, intval($parts[1]), intval($parts[0]), intval($parts[2]));
+}
+
+function sanadSarfJson($data) {
+    if (!headers_sent()) header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit();
+}
 
 // Initialize variables
 $amount = isset($_REQUEST['amount']) ? $_REQUEST['amount'] : '';
@@ -33,26 +47,99 @@ $aqarid = isset($_REQUEST['aqarid']) ? intval($_REQUEST['aqarid']) : 0;
 $checkrakam = isset($_REQUEST['checkrakam']) ? addslashes($_REQUEST['checkrakam']) : '';
 $checkdate = isset($_REQUEST['checkdate']) ? addslashes($_REQUEST['checkdate']) : '';
 $checkbank = isset($_REQUEST['checkbank']) ? addslashes($_REQUEST['checkbank']) : '';
-$nonedeleverttomalek = isset($_REQUEST['nonedeleverttomalek']) ? floatval($_REQUEST['nonedeleverttomalek']) : 0;
+$formuid = isset($_REQUEST['formuid']) ? substr(preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$_REQUEST['formuid']), 0, 120) : '';
 
+// Owner balance for the selected property (same split as the delivery pages).
+if ($ajax_request == 1 && ($_REQUEST['action'] ?? '') === 'owner_balance') {
+    try {
+        $property = ownerAccountProperty($link, $aqarid);
+        if (!$property) sanadSarfJson(array('success' => false, 'message' => 'العقار غير موجود.'));
+        sanadSarfJson(ownerAccountBalanceView($link, $property));
+    } catch (Throwable $error) {
+        error_log('Owner balance: ' . $error->getMessage());
+        sanadSarfJson(array('success' => false, 'message' => 'تعذر حساب رصيد المالك.'));
+    }
+}
+
+// Office expense, wages and other spending: recorded exactly like office_expense.hnt / the manual
+// payment voucher (masrofat idaqar=0 + payment_voucher), with VAT, supplier and payment method.
+if ($ajax_request == 1 && ($_REQUEST['action'] ?? '') === 'office_expense') {
+    try {
+        $expenseDate = sanadSarfDate($sanadate_input, $dcal);
+        if (!$expenseDate) throw new RuntimeException('تاريخ الصرف غير صحيح.');
+        $fromBank = ($_POST['source'] ?? 'cash') === 'bank';
+        $method = intval($_POST['payment_type'] ?? 1);
+        if (!$fromBank) $method = 1;
+        elseif (!in_array($method, array(2, 4, 5), true)) $method = 4;
+        $expenseBankId = 0;
+        if ($fromBank && intval($_POST['bankid'] ?? 0) > 0) {
+            $bankRow = receiptCommissionRows($link, 'SELECT id FROM bankacounts WHERE ownerid2=0 AND id=?', array(intval($_POST['bankid'])));
+            if (!$bankRow) throw new RuntimeException('الحساب البنكي المحدد غير متاح.');
+            $expenseBankId = intval($bankRow[0]['id']);
+        }
+        $saved = expensePaymentVoucherCreateManual($link, array(
+            'expense_payment_token' => $_POST['expense_payment_token'] ?? '',
+            'formuid' => $formuid,
+            'depositeamount' => (string)($_POST['amount'] ?? ''),
+            'idmasrofcod' => intval($_POST['idmasrofcod'] ?? 0),
+            'mostagername' => (string)($_POST['mostafeed'] ?? ''),
+            'mybyan' => (string)($_POST['bayansanad'] ?? ''),
+            'period' => date('d/m/Y', $expenseDate),
+            'depositeamount_vat' => trim((string)($_POST['expense_vat'] ?? '')) === '' ? '0' : (string)$_POST['expense_vat'],
+            'payment_type' => $method,
+            'cheqnumber' => $method === 1 ? '' : (string)($_POST['checkrakam'] ?? ''),
+            'cheqon' => $method === 1 ? '' : (string)($_POST['checkbank'] ?? ''),
+            'cheqdate1' => $method === 1 ? '' : trim((string)($_POST['checkdate'] ?? '')),
+            'notes' => (string)($_POST['note'] ?? ''),
+            'suppliername' => (string)($_POST['suppliername'] ?? ''),
+            'suppliervatnumber' => (string)($_POST['suppliervatnumber'] ?? ''),
+        ));
+        if ($expenseBankId > 0) {
+            $hasBankColumn = receiptCommissionRows($link, "SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='masrofat' AND COLUMN_NAME='bankid'");
+            if ($hasBankColumn) receiptCommissionQuery($link, 'UPDATE masrofat SET bankid=? WHERE idmasrof=? AND bankid=0', array($expenseBankId, intval($saved['expense_id'])))->close();
+        }
+        if (empty($saved['duplicate'])) {
+            loginfo("info", "add", "مصروف مكتب رقم " . intval($saved['expense_id']) . " من سند الصرف", "", "masrofat", $saved['expense_id'], $link);
+        }
+        sanadSarfJson(array('success' => true, 'expense_id' => intval($saved['expense_id']), 'voucher_id' => intval($saved['voucher_id']), 'duplicate' => !empty($saved['duplicate'])));
+    } catch (Throwable $error) {
+        if (!$error instanceof RuntimeException) error_log('sanad_sarf office expense: ' . $error->getMessage());
+        sanadSarfJson(array('success' => false, 'message' => $error instanceof RuntimeException ? $error->getMessage() : 'تعذر حفظ المصروف.'));
+    }
+}
 
 // Handle AJAX form submission
 if ($amount && $ajax_request == 1) {
-    // Owners are paid only from the delivery pages, which apply VAT, fee and insurance rules.
-    if (!in_array($movement, array(1, 2, 5, 6, 7, 8, 9, 10), true)) {
-        echo json_encode(array('success' => false, 'message' => 'تسليم مبالغ الملاك يتم من شاشة تسليم المبالغ للمالك.'), JSON_UNESCAPED_UNICODE);
-        exit();
+    // Office expenses (old types 5..10) are recorded as office expenses above, not as cash movements.
+    if (!in_array($movement, array(1, 2, 3, 4), true)) {
+        sanadSarfJson(array('success' => false, 'message' => 'اختر نوع الحركة. مصروفات المكتب والأجور تُسجل من خيار مصروف مكتب.'));
     }
-    // Process date
-    $payeddate = explode("/", $sanadate_input);
-    if (count($payeddate) == 3 && $payeddate[2] < 1700) {
-        $dateo = $dcal->u2g($payeddate[0], $payeddate[1], $payeddate[2]);
-        $payeddate[0] = $dateo['day'];
-        $payeddate[1] = $dateo['month'];
-        $payeddate[2] = $dateo['year'];
+    $sanadate = sanadSarfDate($sanadate_input, $dcal);
+    if (!$sanadate) {
+        sanadSarfJson(array('success' => false, 'message' => 'تاريخ الصرف غير صحيح.'));
     }
 
-    $sanadate = mktime(0, 0, 0, $payeddate[1], $payeddate[0], $payeddate[2]);
+    // Payment to an owner: balance checked on the server, settles the property when it clears it.
+    if ($movement === 3 || $movement === 4) {
+        $result = ownerAccountPay($link, array(
+            'property_id' => $aqarid, 'movement' => $movement, 'amount' => $amount, 'date' => $sanadate,
+            'bayan' => $_REQUEST['bayansanad'] ?? '', 'note' => $_REQUEST['note'] ?? '', 'mostafeed' => $_REQUEST['mostafeed'] ?? '',
+            'mowazaf' => $_REQUEST['mowazaf'] ?? '', 'bankid' => $_REQUEST['bankid'] ?? 0, 'payment_type' => $_REQUEST['payment_type'] ?? 4,
+            'checkrakam' => $_REQUEST['checkrakam'] ?? '', 'checkdate' => $_REQUEST['checkdate'] ?? '', 'checkbank' => $_REQUEST['checkbank'] ?? '',
+            'formuid' => $formuid,
+        ));
+        if (!empty($result['success']) && empty($result['duplicate'])) {
+            loginfo("info", "add", "سند صرف للمالك رقم " . intval($result['sanad_id']) . ($result['closed'] ? " مع تصفية العقار" : " تحت الحساب"), "", "sanadsarf", $result['sanad_id'], $link);
+        }
+        sanadSarfJson($result);
+    }
+
+    if ($formuid !== '') {
+        $existing = mysql_fetch_array(mysql_query("SELECT sanadid FROM sanadsarf WHERE formuid='" . addslashes($formuid) . "' LIMIT 1", $link));
+        if (!empty($existing['sanadid'])) {
+            sanadSarfJson(array('success' => true, 'duplicate' => true, 'message' => 'تم حفظ هذا السند مسبقاً ولم يتكرر.', 'sanad_id' => intval($existing['sanadid'])));
+        }
+    }
 
     // Office bank of the movement; none when only cash moves.
     $transferBankId = 0;
@@ -64,85 +151,88 @@ if ($amount && $ajax_request == 1) {
     // Insert payment voucher
     $sql = "INSERT INTO sanadsarf SET
             sanadate = '" . addslashes($sanadate) . "',
-            amount = '" . addslashes($amount) . "',
+            amount = '" . addslashes(round(floatval($amount), 2)) . "',
             bayan = '" . $bayansanad . "',
             note = '" . $note . "',
             mostafeed = '" . $mostafeed . "',
             qayedtype = '" . $movement . "',
             mowazaf = '" . $mowazaf . "',
-            aqarid = '" . $aqarid . "',
+            aqarid = '0',
             checkrakam = '" . $checkrakam . "',
             checkdate = '" . $checkdate . "',
             checkbank = '" . $checkbank . "',
+            formuid = '" . addslashes($formuid) . "',
             bankid = '" . $transferBankId . "'";
 
-    mysql_query($sql, $link);
+    if (!mysql_query($sql, $link)) {
+        sanadSarfJson(array('success' => false, 'message' => 'تعذر حفظ السند.'));
+    }
     $sanadsarfrakam = mysql_insert_id();
 
-    // Lock tables for transaction
-    mysql_query("LOCK TABLES eradat WRITE, sanadsarf WRITE, masrofat WRITE", $link);
-
-    $reminder = $nonedeleverttomalek - floatval($amount);
-    $nethampoint = 0;
-
-    // Check if we need to create a system checkpoint
-    if ($reminder < 2 && ($movement == 3 || $movement == 4) && $aqarid > 0) {
-        $mytime = time();
-        mysql_query("UPDATE eradat SET tasfia = '" . $mytime . "' WHERE tasfia = '' AND idaqar = '" . $aqarid . "'", $link);
-        mysql_query("UPDATE sanadsarf SET tasfia = '" . $mytime . "' WHERE tasfia = '' AND aqarid = '" . $aqarid . "'", $link);
-        mysql_query("UPDATE masrofat SET tasfia = '" . $mytime . "' WHERE tasfia = '' AND idaqar = '" . $aqarid . "'", $link);
-        $nethampoint = 1;
-    }
-
-    mysql_query("UNLOCK TABLES", $link);
-
-    // Return JSON response
-    $response = array(
+    sanadSarfJson(array(
         'success' => true,
         'message' => 'تم إدراج السند بنجاح',
         'sanad_id' => $sanadsarfrakam,
-        'reminder' => $reminder,
-        'nethampoint' => $nethampoint
-    );
+        'closed' => false,
+        'remaining' => 0
+    ));
+}
 
-    echo json_encode($response, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+// Success page after an office expense
+$savedExpense = isset($_REQUEST['expense']) ? intval($_REQUEST['expense']) : 0;
+if ($savedExpense) {
+    $expenseRow = receiptCommissionRows($link, 'SELECT m.idmasrof, m.amount, m.payment_voucher_id, c.masrofkind FROM masrofat m
+        LEFT JOIN masrofattakweed c ON c.idmasrofcod=m.idmasrofcod WHERE m.idmasrof=? AND m.idaqar=0', array($savedExpense));
+    $expenseRow = $expenseRow ? $expenseRow[0] : null;
+    ?>
+    <div class="container py-4" style="max-width: 720px;">
+        <div class="card border-0 shadow-sm text-center p-4">
+            <div class="display-5 text-success mb-2"><i class="bi bi-check-circle-fill"></i></div>
+            <?php if ($expenseRow) { ?>
+                <h4 class="mb-1">تم تسجيل مصروف المكتب وإصدار سند الصرف رقم <?= intval($expenseRow['payment_voucher_id']) ?></h4>
+                <div class="text-muted mb-3"><?= htmlspecialchars((string)$expenseRow['masrofkind']) ?> — <strong dir="ltr"><?= number_format($expenseRow['amount'], 2) ?></strong> <?= $myomla ?></div>
+            <?php } else { ?>
+                <h4 class="mb-3">تم تسجيل المصروف</h4>
+            <?php } ?>
+            <div class="d-flex flex-wrap gap-2 justify-content-center">
+                <?php if ($expenseRow && intval($expenseRow['payment_voucher_id']) > 0) { ?><a href="<?= htmlspecialchars(expensePaymentVoucherPrintUrl($expenseRow['payment_voucher_id'])) ?>" class="btn btn-primary"><i class="bi bi-printer me-1"></i>طباعة سند الصرف</a><?php } ?>
+                <a href="sanad_sarf.hnt" class="btn btn-outline-primary"><i class="bi bi-plus-circle me-1"></i>سند جديد</a>
+                <a href="office_expense.hnt" class="btn btn-outline-secondary"><i class="bi bi-briefcase me-1"></i>مصروفات المكتب</a>
+            </div>
+        </div>
+    </div>
+    <?php
+    require('../../../foter.hnt');
     exit();
 }
 
-// Handle success messages
-$nethampoint = isset($_REQUEST['nethampoint']) ? intval($_REQUEST['nethampoint']) : 0;
-$reminder = isset($_REQUEST['reminder']) ? floatval($_REQUEST['reminder']) : 0;
+// Success page after saving
 $shwome = isset($_REQUEST['shwome']) ? intval($_REQUEST['shwome']) : 0;
-
-if ($nethampoint) {
-    echo '<div class="alert alert-success text-center mb-3" role="alert">
-            <i class="bi bi-check-circle-fill me-2"></i>
-            <strong>تم إنشاء نقطة نظام بتاريخ اليوم</strong> - لن تظهر الإيرادات والمصروفات السابقة في سند القبض
-          </div>';
-}
-
-if ($reminder) {
-    echo '<div class="alert alert-warning text-center mb-3" role="alert">
-            <i class="bi bi-exclamation-triangle-fill me-2"></i>
-            <strong>تنبيه:</strong> تم إنشاء نقطة نظام وعليك أن تصرف مبلغ ' . number_format($reminder, 2) . ' وذلك لضبط الحسابات
-          </div>';
-}
+$closed = isset($_REQUEST['closed']) ? intval($_REQUEST['closed']) : 0;
+$remaining = isset($_REQUEST['remaining']) ? floatval($_REQUEST['remaining']) : 0;
 
 if ($shwome) {
-    echo '<div class="alert alert-success text-center mb-3" role="alert">
-            <i class="bi bi-check-circle-fill me-2"></i>
-            <h5>تم إدراج السند بنجاح</h5>
-            <div class="mt-3">
-                <a href="selectprintform.hnt?formtype=paymentvaoucher&id=' . $shwome . '" class="btn btn-primary me-2">
-                    <i class="bi bi-printer me-1"></i>
-                    عرض نسخة للطباعة
-                </a>
-                <a href="reports.hnt" class="btn btn-secondary">
-                    <i class="bi bi-x-circle me-1"></i>
-                    إلغاء الأمر
-                </a>
+    $saved = mysql_fetch_array(mysql_query("SELECT sanadid, amount, qayedtype, aqarid FROM sanadsarf WHERE sanadid='" . $shwome . "' LIMIT 1", $link));
+    $isOwnerVoucher = $saved && in_array(intval($saved['qayedtype']), array(3, 4), true);
+    ?>
+    <div class="container py-4" style="max-width: 720px;">
+        <div class="card border-0 shadow-sm text-center p-4">
+            <div class="display-5 text-success mb-2"><i class="bi bi-check-circle-fill"></i></div>
+            <h4 class="mb-1">تم إدراج سند الصرف رقم <?= intval($shwome) ?></h4>
+            <?php if ($saved) { ?><div class="text-muted mb-3">المبلغ: <strong dir="ltr"><?= number_format($saved['amount'], 2) ?></strong> <?= $myomla ?></div><?php } ?>
+            <?php if ($isOwnerVoucher && $closed) { ?>
+                <div class="alert alert-success mb-3"><i class="bi bi-flag-fill me-1"></i>تمت تصفية حساب المالك لهذا العقار: سُلّمت التحصيلات والمصروفات والدفعات السابقة، وستُرحَّل أتعاب الإدارة والمصروفات المخصومة مع هذا السند.</div>
+            <?php } elseif ($isOwnerVoucher) { ?>
+                <div class="alert alert-info mb-3"><i class="bi bi-hourglass-split me-1"></i>دفعة تحت الحساب. الرصيد المتبقي للمالك: <strong dir="ltr"><?= number_format($remaining, 2) ?></strong>. تُصفّى الدفعات عند صرف كامل الرصيد من هذه الشاشة.</div>
+            <?php } ?>
+            <div class="d-flex flex-wrap gap-2 justify-content-center">
+                <a href="selectprintform.hnt?formtype=paymentvaoucher&id=<?= intval($shwome) ?>" class="btn btn-primary"><i class="bi bi-printer me-1"></i>عرض نسخة للطباعة</a>
+                <a href="sanad_sarf.hnt<?= $isOwnerVoucher && !$closed ? '?owner=' . intval($saved['aqarid']) : '' ?>" class="btn btn-outline-primary"><i class="bi bi-plus-circle me-1"></i>سند جديد</a>
+                <a href="allsarfsanad.hnt" class="btn btn-outline-secondary"><i class="bi bi-list-ul me-1"></i>سندات الصرف</a>
             </div>
-          </div>';
+        </div>
+    </div>
+    <?php
     require('../../../foter.hnt');
     exit();
 }
@@ -154,679 +244,548 @@ if ($hnt_dll || $hnt_supper_dll == 5) {
     $today_arr = $dcal->g2u(date("d", time()), date("m", time()), date("Y", time()));
     $today = $today_arr['day'] . '/' . $today_arr['month'] . '/' . $today_arr['year'];
 }
+
+// Properties whose rent goes to an owner
+$hasIncomeTo = (bool)mysql_num_rows(mysql_query("SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='amlak' AND COLUMN_NAME='rent_income_to'", $link));
+$ownerProperties = array();
+$propertyResult = mysql_query("SELECT idaqar, aqarname, ownername FROM amlak" . ($hasIncomeTo ? " WHERE rent_income_to<>'office'" : "") . " ORDER BY aqarname", $link);
+while ($propertyResult && ($row = mysql_fetch_array($propertyResult))) $ownerProperties[] = $row;
+$preselectOwner = isset($_REQUEST['owner']) ? intval($_REQUEST['owner']) : 0;
+$ownerMode = isset($_REQUEST['owner']);
+$expenseCategories = expensePaymentVoucherReady($link) ? expensePaymentVoucherCategories($link) : array();
+$expenseToken = expensePaymentVoucherToken();
+
+$officeBanks = array();
+$transferBanks = mysql_query("SELECT id, bankname, acountnumber FROM bankacounts WHERE ownerid2=0 ORDER BY id", $link);
+while ($transferBanks && ($bankRow = mysql_fetch_array($transferBanks))) $officeBanks[] = $bankRow;
 ?>
 
 <style>
-.summary-card {
-    background: white;
-    border-radius: 8px;
-    padding: 1rem;
-    box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-    margin-bottom: 0.75rem;
-}
-
-.summary-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 0.5rem 0;
-    border-bottom: 1px solid #e5e7eb;
-}
-
-.summary-row:last-child {
-    border-bottom: none;
-}
-
-.summary-label {
-    font-weight: 600;
-    color: #4b5563;
-}
-
-.summary-value {
-    font-weight: 700;
-    color: #1f2937;
-}
-
-.summary-value.negative {
-    color: #dc2626;
-}
-
-.summary-value.positive {
-    color: #16a34a;
-}
-
-.data-table-container {
-    background: white;
-    border-radius: 8px;
-    padding: 1rem;
-    box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-    max-height: 300px;
-    overflow-y: auto;
-}
-
-.help-note {
-    background: #f0fdf4;
-    border-left: 4px solid #16a34a;
-    padding: 1rem;
-    border-radius: 4px;
-    margin-top: 1rem;
-}
-
-.warning-note {
-    background: #fef3c7;
-    border-left: 4px solid #f59e0b;
-    padding: 1rem;
-    border-radius: 4px;
-    margin-top: 1rem;
-}
+.ss-page { --brand: #1f4e5f; --brand-dark: #163a47; --line: #dfe3e8; --soft: #f4f6f8; --tint: #e3edf0; --muted: #6b7785; }
+.ss-page .ss-head { background: var(--brand); color: #fff; border-radius: 8px; padding: .8rem 1.1rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.ss-page .ss-head h4 { font-size: 1.2rem; font-weight: 700; margin: 0; color: #fff; }
+.ss-page .ss-head .ss-sub { font-size: .82rem; opacity: .85; }
+.ss-page .ss-head .ss-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+.ss-page .ss-card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.1rem; margin-bottom: 1rem; }
+.ss-page .ss-card > h6 { font-weight: 700; color: #1f2d3a; margin-bottom: .8rem; display: flex; align-items: center; gap: .4rem; }
+.ss-page .ss-step { display: inline-flex; width: 22px; height: 22px; border-radius: 50%; background: var(--brand); color: #fff; font-size: .75rem; align-items: center; justify-content: center; }
+.ss-page .ss-kinds { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: .5rem; }
+.ss-page .ss-kind { position: relative; }
+.ss-page .ss-kind input { position: absolute; opacity: 0; pointer-events: none; }
+.ss-page .ss-kind label { display: flex; flex-direction: column; align-items: center; gap: .25rem; border: 1px solid var(--line); border-radius: 8px; padding: .7rem .5rem; cursor: pointer; text-align: center; height: 100%; font-weight: 600; color: #3b4652; transition: border-color .15s, background .15s; }
+.ss-page .ss-kind label i { font-size: 1.35rem; color: var(--brand); }
+.ss-page .ss-kind label small { font-weight: 400; color: var(--muted); font-size: .74rem; }
+.ss-page .ss-kind input:checked + label { border-color: var(--brand); background: var(--tint); box-shadow: inset 0 0 0 1px var(--brand); }
+.ss-page .ss-kind input:focus-visible + label { outline: 2px solid var(--brand); outline-offset: 2px; }
+.ss-page .ss-seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; flex-wrap: wrap; }
+.ss-page .ss-seg input { position: absolute; opacity: 0; pointer-events: none; }
+.ss-page .ss-seg label { padding: .45rem .9rem; cursor: pointer; font-size: .88rem; color: #3b4652; border-inline-start: 1px solid var(--line); margin: 0; }
+.ss-page .ss-seg label:first-of-type { border-inline-start: 0; }
+.ss-page .ss-seg input:checked + label { background: var(--brand); color: #fff; }
+.ss-page .ss-flow { background: var(--soft); border-radius: 8px; padding: .6rem .8rem; font-size: .85rem; color: #3b4652; display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.ss-page .ss-flow .ss-acc { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: .1rem .5rem; font-weight: 600; }
+.ss-page .form-label { font-weight: 600; font-size: .85rem; color: #3b4652; margin-bottom: .3rem; }
+.ss-page .ss-amount { font-size: 1.15rem; font-weight: 700; direction: ltr; text-align: right; }
+.ss-page .ss-balance { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.ss-page .ss-balance .ss-row { display: flex; justify-content: space-between; gap: .75rem; padding: .45rem .8rem; font-size: .88rem; border-bottom: 1px solid #edf0f2; }
+.ss-page .ss-balance .ss-row:last-child { border-bottom: 0; }
+.ss-page .ss-balance .ss-row .v { font-weight: 700; direction: ltr; white-space: nowrap; }
+.ss-page .ss-balance .ss-row.minus .v { color: #b42318; }
+.ss-page .ss-balance .ss-row.plus .v { color: #067647; }
+.ss-page .ss-balance .ss-row.sub { background: var(--soft); font-weight: 700; }
+.ss-page .ss-balance .ss-row.total { background: var(--brand); color: #fff; font-weight: 800; font-size: .95rem; }
+.ss-page .ss-balance .ss-row.total .v { color: #fff; }
+.ss-page .ss-balance .ss-row .hint { display: block; font-size: .74rem; color: var(--muted); font-weight: 400; }
+.ss-page .ss-chips { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .8rem; }
+.ss-page .ss-chip { background: var(--tint); color: var(--brand); border-radius: 999px; padding: .15rem .6rem; font-size: .76rem; font-weight: 600; }
+.ss-page .ss-after { border-radius: 8px; padding: .6rem .8rem; font-size: .88rem; margin-top: .6rem; }
+.ss-page .ss-after.part { background: #eff8ff; color: #175cd3; }
+.ss-page .ss-after.full { background: #ecfdf3; color: #067647; }
+.ss-page .ss-after.over { background: #fef3f2; color: #b42318; }
+.ss-page .ss-table { margin: 0; }
+.ss-page .ss-table thead th { background: var(--soft); color: #3b4652; font-size: .78rem; font-weight: 700; white-space: nowrap; border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 1; }
+.ss-page .ss-table td { font-size: .85rem; padding: .4rem .6rem; vertical-align: middle; }
+.ss-page .ss-table .ss-amt { text-align: left; direction: ltr; white-space: nowrap; }
+.ss-page .ss-table tfoot td { background: var(--soft); font-weight: 800; border-top: 2px solid var(--line); }
+.ss-page .ss-scroll { max-height: 360px; overflow: auto; }
+.ss-page .ss-empty { color: var(--muted); text-align: center; padding: 1.5rem; font-size: .9rem; }
+.ss-page .ss-tabs .nav-link { font-size: .88rem; font-weight: 600; color: #3b4652; }
+.ss-page .ss-tabs .nav-link.active { color: var(--brand); }
+.ss-page .ss-tabs .badge { background: var(--tint); color: var(--brand); }
+.ss-page .ss-actions-bar { display: flex; gap: .6rem; flex-wrap: wrap; justify-content: flex-end; }
+.ss-page .ss-help { font-size: .82rem; color: var(--muted); }
+.ss-page .ss-help li { margin-bottom: .3rem; }
+.ss-page .select2-container { width: 100% !important; }
 </style>
 
-<div class="container-fluid py-3">
-    <!-- Page Header -->
-    <div class="card shadow-sm border-0 mb-4">
-        <div class="card-header text-white" style="background: linear-gradient(135deg, #189c2aff 0%, #066d96ff 100%);">
-            <h4 class="mb-0">
-                <i class="bi bi-receipt me-2"></i>
-                <?= $sc_title ?>
-            </h4>
+<div class="container-fluid py-3 ss-page">
+    <div class="ss-head">
+        <div>
+            <h4><i class="bi bi-receipt me-2"></i><?= $sc_title ?></h4>
+            <div class="ss-sub">تحويلات الصندوق والبنك، الصرف للمالك، ومصروفات المكتب</div>
         </div>
-        <div class="card-body p-4">
-            <div class="row">
-                <!-- Form Section -->
-                <div class="col-lg-8">
-                    <form method="post" id="formsandsarf" class="needs-validation" novalidate>
-                        <input type="hidden" name="formuid" id="formuid" value="<?= str_replace('.', '', microtime() . rand(11111, 99999) . rand(11111, 99999) . rand(111, 999) . rand(111, 999)); ?>">
-                        <input type="hidden" name="nonedeleverttomalek" id="nonedeleverttomalek" value="0">
-                        <input type="hidden" name="ajax" value="1">
-                        <input type="hidden" name="ajaxsubmit" value="1">
-                        <!-- Movement Type -->
-                        <div class="mb-3">
-                            <label for="movement" class="form-label">
-                                <i class="bi bi-arrow-left-right me-1"></i>
-                                اختر الحركة
-                            </label>
-                            <select name="movement" class="form-select" id="movement" required>
-                                <option value="1">من حساب الصندوق إلى حساب البنك</option>
-                                <option value="2">من حساب البنك إلى حساب الصندوق</option>
-                                <option value="5">من حساب الصندوق إلى حساب مصروفات المكتب</option>
-                                <option value="6">من حساب البنك إلى حساب مصروفات المكتب</option>
-                                <option value="7">من حساب الصندوق إلى حساب أجور العاملين</option>
-                                <option value="8">من حساب البنك إلى حساب أجور العاملين</option>
-                                <option value="9">من حساب الصندوق إلى حساب مصروفات أخرى</option>
-                                <option value="10">من حساب البنك إلى حساب مصروفات أخرى</option>
-                            </select>
+        <div class="ss-actions">
+            <a href="allsarfsanad.hnt" class="btn btn-light btn-sm"><i class="bi bi-list-ul me-1"></i>سندات الصرف</a>
+            <a href="/aqary/admin/sendmonytoowner.hnt" class="btn btn-outline-light btn-sm"><i class="bi bi-person-check me-1"></i>تسليم التحصيلات للمالك</a>
+        </div>
+    </div>
+
+    <form method="post" id="formsandsarf" novalidate autocomplete="off">
+        <input type="hidden" name="formuid" id="formuid" value="<?= str_replace('.', '', microtime() . rand(11111, 99999) . rand(11111, 99999) . rand(111, 999) . rand(111, 999)); ?>">
+        <input type="hidden" name="ajax" value="1">
+        <input type="hidden" name="movement" id="movement" value="1">
+        <input type="hidden" name="expense_payment_token" value="<?= htmlspecialchars($expenseToken) ?>">
+
+        <div class="row g-3">
+            <div class="col-xl-7">
+                <!-- 1. Movement -->
+                <div class="ss-card">
+                    <h6><span class="ss-step">1</span>نوع الحركة</h6>
+                    <div class="ss-kinds mb-3">
+                        <div class="ss-kind"><input type="radio" name="kind" id="kindTransfer" value="transfer" checked><label for="kindTransfer"><i class="bi bi-arrow-left-right"></i>تحويل<small>بين الصندوق والبنك</small></label></div>
+                        <div class="ss-kind"><input type="radio" name="kind" id="kindOwner" value="owner"><label for="kindOwner"><i class="bi bi-person-check"></i>صرف للمالك<small>من رصيده المستحق</small></label></div>
+                        <div class="ss-kind"><input type="radio" name="kind" id="kindExpense" value="expense"><label for="kindExpense"><i class="bi bi-briefcase"></i>مصروف مكتب<small>مصروفات، رواتب وأجور، أخرى</small></label></div>
+                    </div>
+                    <div class="d-flex flex-wrap align-items-center gap-3 mb-3">
+                        <span class="form-label mb-0" id="sourceLabel">الصرف من</span>
+                        <div class="ss-seg" role="radiogroup" aria-labelledby="sourceLabel">
+                            <input type="radio" name="source" id="srcCash" value="cash" checked><label for="srcCash"><i class="bi bi-cash-stack me-1"></i><span id="srcCashText">الصندوق</span></label>
+                            <input type="radio" name="source" id="srcBank" value="bank"><label for="srcBank"><i class="bi bi-bank me-1"></i><span id="srcBankText">البنك</span></label>
                         </div>
-
-                        <!-- Office bank -->
-                        <div class="mb-3" id="transferBankSection">
-                            <label for="bankid" class="form-label"><i class="bi bi-bank me-1"></i>الحساب البنكي للمكتب</label>
-                            <select name="bankid" id="bankid" class="form-select">
-                                <option value="0">حساب البنوك الافتراضي</option>
-                                <?php
-                                $transferBanks = mysql_query("SELECT id, bankname, acountnumber FROM bankacounts WHERE ownerid2=0 ORDER BY id", $link);
-                                while ($transferBanks && ($bankRow = mysql_fetch_array($transferBanks))) {
-                                    echo '<option value="' . intval($bankRow['id']) . '">' . htmlspecialchars($bankRow['bankname'] . ' - ' . $bankRow['acountnumber']) . '</option>';
-                                }
-                                ?>
-                            </select>
-                        </div>
-
-                        <!-- Property Selection -->
-                        <div class="mb-3" id="propertySection">
-                            <label for="idaqar" class="form-label">
-                                <i class="bi bi-building me-1"></i>
-                                اختر العقار
-                            </label>
-                            <select name="aqarid" id="idaqar" class="form-select">
-                                <option value="">اختر العقار</option>
-                                <?php
-                                $sql = "SELECT idaqar, aqarname FROM amlak ORDER BY aqarname";
-                                $result = mysql_query($sql, $link);
-                                while ($row = mysql_fetch_array($result)) {
-                                    echo '<option value="' . $row['idaqar'] . '">' . htmlspecialchars($row['aqarname']) . '</option>';
-                                }
-                                ?>
-                            </select>
-                        </div>
-
-                        <div class="row">
-                            <!-- Payment Date -->
-                            <div class="col-md-6 mb-3">
-                                <label for="sanadate" class="form-label">
-                                    <i class="bi bi-calendar-event me-1"></i>
-                                    تاريخ الصرف
-                                </label>
-                                <input type="text" name="sanadate" id="sanadate" class="form-control" value="<?= $today ?>" required>
-                                <div class="form-text">
-                                    <i class="bi bi-info-circle me-1"></i>
-                                    أدخل التاريخ بالشكل: 20/7/1400
-                                </div>
-                            </div>
-
-                            <!-- Amount -->
-                            <div class="col-md-6 mb-3">
-                                <label for="amount" class="form-label">
-                                    <i class="bi bi-cash me-1"></i>
-                                    المبلغ
-                                </label>
-                                <div class="input-group">
-                                    <input type="number" step="0.01" name="amount" id="amount" class="form-control" required>
-                                    <span class="input-group-text"><?= $myomla ?></span>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Payment Method -->
-                        <div class="mb-3">
-                            <label class="form-label">
-                                <i class="bi bi-credit-card me-1"></i>
-                                طريقة الدفع
-                            </label>
-                            <div class="form-check">
-                                <input class="form-check-input" type="radio" name="payment_method" id="nakdan" value="cash" checked>
-                                <label class="form-check-label" for="nakdan">
-                                    <i class="bi bi-cash-stack me-1"></i>
-                                    نقداً
-                                </label>
-                            </div>
-                            <div class="form-check">
-                                <input class="form-check-input" type="radio" name="payment_method" id="checkan" value="check">
-                                <label class="form-check-label" for="checkan">
-                                    <i class="bi bi-file-earmark-text me-1"></i>
-                                    شيك
-                                </label>
-                            </div>
-                        </div>
-
-                        <!-- Check Details (Hidden by default) -->
-                        <div id="checkDetails" style="display: none;">
-                            <div class="card mb-3" style="background: #f8f9fa;">
-                                <div class="card-body">
-                                    <h6 class="card-title">
-                                        <i class="bi bi-file-earmark-text me-1"></i>
-                                        تفاصيل الشيك
-                                    </h6>
-                                    <div class="row">
-                                        <div class="col-md-4 mb-3">
-                                            <label for="checkrakam" class="form-label">رقم الشيك</label>
-                                            <input type="text" name="checkrakam" id="checkrakam" class="form-control">
-                                        </div>
-                                        <div class="col-md-4 mb-3">
-                                            <label for="checkdate" class="form-label">تاريخ الشيك</label>
-                                            <input type="text" name="checkdate" id="checkdate" class="form-control">
-                                        </div>
-                                        <div class="col-md-4 mb-3">
-                                            <label for="checkbank" class="form-label">اسم البنك</label>
-                                            <input type="text" name="checkbank" id="checkbank" class="form-control">
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="row">
-                            <!-- Description -->
-                            <div class="col-md-6 mb-3">
-                                <label for="bayansanad" class="form-label">
-                                    <i class="bi bi-card-text me-1"></i>
-                                    البيان
-                                </label>
-                                <input type="text" name="bayansanad" id="bayansanad" class="form-control">
-                            </div>
-
-                            <!-- Beneficiary -->
-                            <div class="col-md-6 mb-3">
-                                <label for="mostafeed" class="form-label">
-                                    <i class="bi bi-person me-1"></i>
-                                    اسم المستفيد
-                                </label>
-                                <input type="text" name="mostafeed" id="mostafeed" class="form-control">
-                            </div>
-                        </div>
-
-                        <div class="row">
-                            <!-- Employee Name -->
-                            <div class="col-md-6 mb-3">
-                                <label for="mowazaf" class="form-label">
-                                    <i class="bi bi-person-badge me-1"></i>
-                                    اسم الموظف
-                                </label>
-                                <input type="text" name="mowazaf" id="mowazaf" class="form-control" value="<?= isset($_SESSION['namev']) ? htmlspecialchars($_SESSION['namev']) : '' ?>">
-                            </div>
-
-                            <!-- Notes -->
-                            <div class="col-md-6 mb-3">
-                                <label for="note" class="form-label">
-                                    <i class="bi bi-sticky me-1"></i>
-                                    ملحوظات
-                                </label>
-                                <input type="text" name="note" id="note" class="form-control">
-                            </div>
-                        </div>
-
-                        <!-- Form Actions -->
-                        <div class="d-grid gap-2 d-md-flex justify-content-md-end mt-4" id="initialButtons">
-                            <button type="button" class="btn btn-primary btn-lg" id="showConfirmBtn">
-                                <i class="bi bi-receipt me-1"></i>
-                                إدراج سند الصرف
-                            </button>
-                            <a href="reports.hnt" class="btn btn-secondary btn-lg">
-                                <i class="bi bi-x-circle me-1"></i>
-                                إلغاء الأمر
-                            </a>
-                        </div>
-
-                        <div class="d-grid gap-2 d-md-flex justify-content-md-end mt-4" id="confirmButtons" style="display: none;">
-                            <button type="submit" class="btn btn-success btn-lg">
-                                <i class="bi bi-check-circle me-1"></i>
-                                تأكيد الإدراج
-                            </button>
-                            <button type="button" class="btn btn-warning btn-lg" id="cancelConfirmBtn">
-                                <i class="bi bi-arrow-counterclockwise me-1"></i>
-                                إلغاء التأكيد
-                            </button>
-                        </div>
-                    </form>
+                    </div>
+                    <div class="mb-3" id="bankSection">
+                        <label for="bankid" class="form-label"><i class="bi bi-bank me-1"></i>الحساب البنكي للمكتب</label>
+                        <select name="bankid" id="bankid" class="form-select">
+                            <option value="0">حساب البنوك الافتراضي</option>
+                            <?php foreach ($officeBanks as $bankRow) { ?>
+                                <option value="<?= intval($bankRow['id']) ?>"><?= htmlspecialchars($bankRow['bankname'] . ' - ' . $bankRow['acountnumber']) ?></option>
+                            <?php } ?>
+                        </select>
+                    </div>
+                    <div class="ss-flow" id="flowLine"></div>
                 </div>
 
-                <!-- Summary Section -->
-                <div class="col-lg-4">
-                    <div class="summary-card">
-                        <h5 class="mb-3">
-                            <i class="bi bi-calculator me-2"></i>
-                            ملخص الحسابات
-                        </h5>
+                <!-- Owner property -->
+                <div class="ss-card" id="ownerSection" style="display:none;">
+                    <h6><span class="ss-step">2</span>العقار والمالك</h6>
+                    <label for="idaqar" class="form-label">العقار</label>
+                    <select name="aqarid" id="idaqar" class="form-select">
+                        <option value="">اختر العقار</option>
+                        <?php foreach ($ownerProperties as $row) { ?>
+                            <option value="<?= intval($row['idaqar']) ?>" data-owner="<?= htmlspecialchars(trim((string)$row['ownername'])) ?>"<?= $preselectOwner === intval($row['idaqar']) ? ' selected' : '' ?>><?= htmlspecialchars($row['aqarname']) ?></option>
+                        <?php } ?>
+                    </select>
+                    <div class="ss-help mt-2"><i class="bi bi-info-circle me-1"></i>تظهر العقارات التي إيجارها للمالك فقط. الرصيد يُحسب بنفس طريقة شاشة تسليم التحصيلات (الضريبة، أتعاب الإدارة، المصروفات، التأمين).</div>
+                </div>
 
-                        <div class="summary-row">
-                            <span class="summary-label">المبالغ المحصلة:</span>
-                            <input type="text" id="allcollectedmony" class="form-control form-control-sm" readonly style="max-width: 120px; text-align: left;">
+                <!-- Office expense -->
+                <div class="ss-card" id="expenseSection" style="display:none;">
+                    <h6><span class="ss-step">2</span>تصنيف المصروف والضريبة</h6>
+                    <?php if (!$expenseCategories) { ?>
+                        <div class="alert alert-warning mb-0">افتح إدارة الأملاك أولاً لتثبيت تحديث سندات صرف المصروفات.</div>
+                    <?php } else { ?>
+                    <div class="row g-3">
+                        <div class="col-md-6">
+                            <label for="idmasrofcod" class="form-label">تصنيف المصروف</label>
+                            <select name="idmasrofcod" id="idmasrofcod" class="form-select">
+                                <option value="">اختر التصنيف</option>
+                                <?php foreach ($expenseCategories as $category) { ?>
+                                    <option value="<?= intval($category['idmasrofcod']) ?>" data-salary="<?= mb_strpos((string)$category['masrofkind'], 'رواتب') !== false ? 1 : 0 ?>"><?= htmlspecialchars($category['masrofkind']) ?></option>
+                                <?php } ?>
+                            </select>
+                            <div class="form-text">تصنيفات "الرواتب" تُرحَّل لحساب الرواتب والأجور، والباقي للمصروفات العامة.</div>
                         </div>
-
-                        <div class="summary-row">
-                            <span class="summary-label">المبالغ المسلمة للمالك:</span>
-                            <input type="text" id="alldeleverdmony" class="form-control form-control-sm" readonly style="max-width: 120px; text-align: left;">
+                        <div class="col-md-6">
+                            <label for="expense_vat" class="form-label">ضريبة القيمة المضافة (ضمن المبلغ)</label>
+                            <input type="number" step="0.01" min="0" name="expense_vat" id="expense_vat" class="form-control ss-amount" placeholder="0.00">
+                            <div class="form-text"><a href="#" id="vat15">احسب 15% من المبلغ</a></div>
                         </div>
-
-                        <div class="summary-row">
-                            <span class="summary-label">مصروفات العقار:</span>
-                            <input type="text" id="allexpensesdmony" class="form-control form-control-sm" readonly style="max-width: 120px; text-align: left;">
+                        <div class="col-md-6">
+                            <label for="suppliername" class="form-label">اسم المورد</label>
+                            <input type="text" name="suppliername" id="suppliername" class="form-control" maxlength="100">
                         </div>
-
-                        <div class="summary-row">
-                            <span class="summary-label">إجمالي المياه:</span>
-                            <input type="text" id="allwaterdmony" class="form-control form-control-sm" readonly style="max-width: 120px; text-align: left;">
+                        <div class="col-md-6">
+                            <label for="suppliervatnumber" class="form-label">الرقم الضريبي للمورد</label>
+                            <input type="text" name="suppliervatnumber" id="suppliervatnumber" class="form-control" maxlength="100" dir="ltr">
+                            <div class="form-text">تُسجل الضريبة كضريبة مدخلات فقط عند وجود الرقم الضريبي للمورد.</div>
                         </div>
+                    </div>
+                    <div class="ss-help mt-2"><i class="bi bi-info-circle me-1"></i>يُسجل المصروف في مصروفات المكتب ويصدر له سند صرف تلقائياً. لصرف عمولات المندوبين استخدم <a href="office_expense.hnt">شاشة مصروفات المكتب</a>.</div>
+                    <?php } ?>
+                </div>
 
-                        <div class="summary-row">
-                            <span class="summary-label">إجمالي التأمين:</span>
-                            <input type="text" id="alltameenmony" class="form-control form-control-sm" readonly style="max-width: 120px; text-align: left;">
-                        </div>
-
-                        <div class="summary-row">
-                            <span class="summary-label">النسبة المستحقة:</span>
-                            <div class="d-flex gap-1">
-                                <input type="text" id="alnesbamony" class="form-control form-control-sm" readonly style="max-width: 60px; text-align: left;">
-                                <span>%</span>
-                                <input type="text" id="alnesbamonytotal" class="form-control form-control-sm" readonly style="max-width: 100px; text-align: left;">
+                <!-- Voucher details -->
+                <div class="ss-card">
+                    <h6><span class="ss-step" id="detailsStep">2</span>بيانات السند</h6>
+                    <div class="row g-3">
+                        <div class="col-md-6">
+                            <label for="amount" class="form-label">المبلغ</label>
+                            <div class="input-group">
+                                <input type="number" step="0.01" min="0.01" name="amount" id="amount" class="form-control ss-amount" required>
+                                <span class="input-group-text"><?= $myomla ?></span>
+                                <button type="button" class="btn btn-outline-primary" id="payAllBtn" style="display:none;" title="صرف كامل الرصيد وتصفية العقار">كامل الرصيد</button>
                             </div>
                         </div>
-
-                        <div class="summary-row">
-                            <span class="summary-label">إضافة التأمين لـ:</span>
-                            <input type="text" id="addtameento" class="form-control form-control-sm" readonly style="max-width: 100px;">
+                        <div class="col-md-6">
+                            <label for="sanadate" class="form-label">تاريخ الصرف</label>
+                            <input type="text" name="sanadate" id="sanadate" class="form-control" value="<?= $today ?>" required dir="ltr">
+                            <div class="form-text">بالشكل يوم/شهر/سنة، مثال: <?= $today ?></div>
                         </div>
-
-                        <div class="summary-row">
-                            <span class="summary-label">إضافة المياه لـ:</span>
-                            <input type="text" id="addwaterto" class="form-control form-control-sm" readonly style="max-width: 100px;">
+                        <div class="col-12" id="afterLineWrap" style="display:none;"><div class="ss-after" id="afterLine"></div></div>
+                        <div class="col-md-6">
+                            <label for="payment_type" class="form-label">طريقة الصرف</label>
+                            <select name="payment_type" id="payment_type" class="form-select">
+                                <option value="1">نقداً</option>
+                                <option value="2">شيك</option>
+                                <option value="4">تحويل بنكي</option>
+                                <option value="5">شبكة</option>
+                            </select>
                         </div>
-
-                        <div class="summary-row">
-                            <span class="summary-label">مبالغ غير مسلمة:</span>
-                            <input type="text" id="allnotdeleverdmony" class="form-control form-control-sm summary-value negative" readonly style="max-width: 120px; text-align: left; font-weight: bold;">
+                        <div class="col-md-6">
+                            <label for="mostafeed" class="form-label">اسم المستفيد</label>
+                            <input type="text" name="mostafeed" id="mostafeed" class="form-control" maxlength="245">
+                        </div>
+                        <div class="col-12" id="checkDetails" style="display:none;">
+                            <div class="row g-2 p-2 rounded" style="background: var(--soft);">
+                                <div class="col-md-4"><label for="checkrakam" class="form-label">رقم الشيك</label><input type="text" name="checkrakam" id="checkrakam" class="form-control" maxlength="50"></div>
+                                <div class="col-md-4"><label for="checkdate" class="form-label">تاريخ الشيك</label><input type="text" name="checkdate" id="checkdate" class="form-control" maxlength="50"></div>
+                                <div class="col-md-4"><label for="checkbank" class="form-label">اسم البنك</label><input type="text" name="checkbank" id="checkbank" class="form-control" maxlength="50"></div>
+                            </div>
+                        </div>
+                        <div class="col-md-6">
+                            <label for="bayansanad" class="form-label">البيان</label>
+                            <input type="text" name="bayansanad" id="bayansanad" class="form-control" maxlength="245">
+                        </div>
+                        <div class="col-md-6">
+                            <label for="note" class="form-label">ملحوظات</label>
+                            <input type="text" name="note" id="note" class="form-control" maxlength="245">
+                        </div>
+                        <div class="col-md-6">
+                            <label for="mowazaf" class="form-label">اسم الموظف</label>
+                            <input type="text" name="mowazaf" id="mowazaf" class="form-control" maxlength="245" value="<?= isset($_SESSION['namev']) ? htmlspecialchars($_SESSION['namev']) : '' ?>">
                         </div>
                     </div>
-
-                    <!-- Help Notes -->
-                    <div class="help-note">
-                        <h6>
-                            <i class="bi bi-info-circle me-1"></i>
-                            ملحوظة هامة
-                        </h6>
-                        <p class="small mb-2">
-                            عند تسديد جميع مطالبات المالك سيتم إنشاء نقطة نظام تلقائياً لهذا العقار.
-                        </p>
-                        <a href="#" id="viewSystemPoints" class="btn btn-sm btn-success">
-                            <i class="bi bi-eye me-1"></i>
-                            استعراض نقاط النظام السابقة
-                        </a>
+                    <hr>
+                    <div class="ss-actions-bar" id="initialButtons">
+                        <a href="reports.hnt" class="btn btn-outline-secondary"><i class="bi bi-x-circle me-1"></i>إلغاء</a>
+                        <button type="button" class="btn btn-primary px-4" id="showConfirmBtn"><i class="bi bi-receipt me-1"></i>إدراج سند الصرف</button>
                     </div>
-
-                    <div class="warning-note">
-                        <h6>
-                            <i class="bi bi-exclamation-triangle me-1"></i>
-                            تنبيه
-                        </h6>
-                        <p class="small mb-2">
-                            المبالغ المقطوعة لإدارة الأملاك يتم إضافتها على هيئة مصروفات للعقار
-                        </p>
-                        <a href="masrofat.hnt" class="btn btn-sm btn-warning">
-                            <i class="bi bi-plus-circle me-1"></i>
-                            إضافة مصروفات
-                        </a>
+                    <div id="confirmButtons" style="display:none;">
+                        <div class="alert alert-warning py-2 mb-2" id="confirmText"></div>
+                        <div class="ss-actions-bar">
+                            <button type="button" class="btn btn-outline-secondary" id="cancelConfirmBtn"><i class="bi bi-arrow-counterclockwise me-1"></i>تعديل</button>
+                            <button type="submit" class="btn btn-success px-4" id="submitBtn"><i class="bi bi-check-circle me-1"></i>تأكيد الإدراج</button>
+                        </div>
                     </div>
                 </div>
             </div>
 
-            <!-- Data Tables Section -->
-            <div class="row mt-4">
-                <div class="col-12">
-                    <div class="d-flex justify-content-between align-items-center mb-3">
-                        <h5>
-                            <i class="bi bi-table me-2"></i>
-                            الإيرادات والمصروفات
-                        </h5>
-                        <div class="btn-group" role="group">
-                            <button type="button" class="btn btn-sm btn-outline-primary" id="prevPage">
-                                <i class="bi bi-chevron-right"></i>
-                            </button>
-                            <input type="text" id="tajpagenum" class="form-control form-control-sm" value="1" style="width: 60px; text-align: center;">
-                            <button type="button" class="btn btn-sm btn-outline-primary" id="nextPage">
-                                <i class="bi bi-chevron-left"></i>
-                            </button>
+            <div class="col-xl-5">
+                <!-- Owner balance -->
+                <div class="ss-card" id="balanceCard" style="display:none;">
+                    <h6><i class="bi bi-calculator"></i>رصيد المالك <span class="ms-auto spinner-border spinner-border-sm text-secondary" id="balanceSpin" style="display:none;"></span></h6>
+                    <div id="balanceEmpty" class="ss-empty"><i class="bi bi-building me-1"></i>اختر العقار لعرض الرصيد المستحق للمالك</div>
+                    <div id="balanceBody" style="display:none;">
+                        <div class="ss-chips" id="propertyChips"></div>
+                        <div class="ss-balance">
+                            <div class="ss-row"><span>المبالغ المحصلة غير المسلمة<span class="hint" id="hReceipts"></span></span><span class="v" id="bCollected"></span></div>
+                            <div class="ss-row minus"><span>حصة المكتب<span class="hint">السعي وضريبته، الخدمات، المياه والتأمين حسب إعدادات العقار</span></span><span class="v" id="bOffice"></span></div>
+                            <div class="ss-row minus" id="rowVat"><span>ضريبة الإيجار يقدمها المكتب<span class="hint">تبقى لدى المكتب لسدادها للهيئة</span></span><span class="v" id="bVat"></span></div>
+                            <div class="ss-row minus"><span>أتعاب الإدارة<span class="hint" id="hFee"></span></span><span class="v" id="bFee"></span></div>
+                            <div class="ss-row sub"><span>صافي المالك من التحصيلات</span><span class="v" id="bNet"></span></div>
+                            <div class="ss-row plus" id="rowCredits"><span>تلفيات من تأمين المستأجرين<span class="hint">بدون نسبة المكتب</span></span><span class="v" id="bCredits"></span></div>
+                            <div class="ss-row minus"><span>مصروفات العقار المدفوعة من المكتب</span><span class="v" id="bExpenses"></span></div>
+                            <div class="ss-row minus"><span>دفعات تحت الحساب سابقة</span><span class="v" id="bAdvances"></span></div>
+                            <div class="ss-row total"><span>الرصيد المستحق للمالك</span><span class="v" id="bAvailable"></span></div>
                         </div>
-                    </div>
-
-                    <div class="row">
-                        <div class="col-md-6">
-                            <div class="data-table-container">
-                                <h6 class="mb-3">
-                                    <i class="bi bi-cash-coin me-1 text-success"></i>
-                                    الإيرادات
-                                </h6>
-                                <div id="containerid"></div>
-                            </div>
-                        </div>
-                        <div class="col-md-6">
-                            <div class="data-table-container">
-                                <h6 class="mb-3">
-                                    <i class="bi bi-wallet2 me-1 text-danger"></i>
-                                    المصروفات
-                                </h6>
-                                <div id="containerid2"></div>
-                            </div>
+                        <div class="alert alert-warning py-2 mt-2 mb-0 small" id="balanceWarn" style="display:none;"></div>
+                        <div class="d-flex flex-wrap gap-2 mt-3">
+                            <a href="#" class="btn btn-sm btn-outline-secondary" id="viewSystemPoints"><i class="bi bi-flag me-1"></i>نقاط النظام السابقة</a>
+                            <a href="#" class="btn btn-sm btn-outline-secondary" id="ownerStatement" target="_blank"><i class="bi bi-file-text me-1"></i>كشف حساب المالك</a>
+                            <a href="masrofat.hnt" class="btn btn-sm btn-outline-warning"><i class="bi bi-plus-circle me-1"></i>إضافة مصروفات للعقار</a>
                         </div>
                     </div>
                 </div>
+
+                <!-- Help -->
+                <div class="ss-card" id="helpCard">
+                    <h6><i class="bi bi-lightbulb"></i>كيف يعمل الصرف للمالك</h6>
+                    <ul class="ss-help ps-3 mb-0">
+                        <li><strong>دفعة تحت الحساب:</strong> أي مبلغ أقل من الرصيد. تُخصم من رصيد المالك وتظهر في كشف حسابه.</li>
+                        <li><strong>صرف كامل الرصيد:</strong> يصفّي العقار؛ تُسلَّم كل التحصيلات والمصروفات والدفعات السابقة معاً، وتُرحَّل أتعاب الإدارة والمصروفات المخصومة في المحاسبة.</li>
+                        <li>ضريبة الإيجار التي يقدمها المكتب لا تُصرف للمالك.</li>
+                        <li>إذا كان للعقار دفعات تحت الحساب، يُكمَل تسليمه من هذه الشاشة وليس من شاشة تسليم التحصيلات، حتى لا يتكرر الصرف.</li>
+                        <li>المبالغ المقطوعة لإدارة الأملاك تُضاف كمصروفات للعقار قبل الصرف.</li>
+                    </ul>
+                </div>
             </div>
+        </div>
+    </form>
+
+    <!-- Owner details -->
+    <div class="ss-card" id="detailsCard" style="display:none;">
+        <ul class="nav nav-tabs ss-tabs mb-2" role="tablist">
+            <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tabReceipts" type="button" role="tab">التحصيلات غير المسلمة <span class="badge" id="cReceipts">0</span></button></li>
+            <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabExpenses" type="button" role="tab">المصروفات <span class="badge" id="cExpenses">0</span></button></li>
+            <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabAdvances" type="button" role="tab">دفعات تحت الحساب <span class="badge" id="cAdvances">0</span></button></li>
+        </ul>
+        <div class="tab-content">
+            <div class="tab-pane fade show active" id="tabReceipts" role="tabpanel"><div class="table-responsive ss-scroll" id="receiptsBox"></div></div>
+            <div class="tab-pane fade" id="tabExpenses" role="tabpanel"><div class="table-responsive ss-scroll" id="expensesBox"></div></div>
+            <div class="tab-pane fade" id="tabAdvances" role="tabpanel"><div class="table-responsive ss-scroll" id="advancesBox"></div></div>
         </div>
     </div>
 </div>
 
 <script>
-// Modern ES6+ JavaScript
+(function () {
+    const CURRENCY = <?= json_encode((string)$myomla, JSON_UNESCAPED_UNICODE) ?>;
+    const KINDS = {
+        transfer: { cash: 1, bank: 2, cashText: 'من الصندوق إلى البنك', bankText: 'من البنك إلى الصندوق' },
+        owner:    { cash: 3, bank: 4, to: 'ذمم الملاك (المالك)' },
+        expense:  { cash: 0, bank: 0, to: 'المصروفات العامة' }
+    };
+    const $id = (x) => document.getElementById(x);
+    const num = (v) => { const n = parseFloat(String(v).replace(/,/g, '')); return isNaN(n) ? 0 : n; };
+    const money = (v) => num(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const minus = (v) => (num(v) > 0.004 ? '-' : '') + money(v);
+    const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const jq = window.jQuery;
+    let balance = null;
+    let balanceRequest = 0;
 
-// Toggle property section based on movement type
-const togglePropertySection = () => {
-    const movement = document.getElementById('movement').value;
-    const propertySection = document.getElementById('propertySection');
+    const kind = () => (document.querySelector('input[name="kind"]:checked') || {}).value || 'transfer';
+    const source = () => (document.querySelector('input[name="source"]:checked') || {}).value || 'cash';
+    const isOwner = () => kind() === 'owner';
+    const setSelect = (el, value) => { if (jq) jq(el).val(value).trigger('change.select2'); else el.value = value; };
+    const show = (el, on) => { el.style.display = on ? '' : 'none'; };
 
-    if (movement == '3' || movement == '4') {
-        propertySection.style.display = 'block';
-    } else {
-        propertySection.style.display = 'none';
-    }
-};
+    function syncMovement() {
+        const k = KINDS[kind()], s = source();
+        $id('movement').value = k[s];
+        $id('srcCashText').textContent = kind() === 'transfer' ? k.cashText : 'الصندوق';
+        $id('srcBankText').textContent = kind() === 'transfer' ? k.bankText : 'البنك';
+        const usesBank = kind() === 'transfer' || s === 'bank';
+        show($id('bankSection'), usesBank);
+        // Payment method follows the source: cash leaves the cash box, cheque/transfer leave the bank.
+        const pt = $id('payment_type');
+        Array.from(pt.options).forEach((o) => { o.disabled = s === 'cash' ? o.value !== '1' : o.value === '1'; });
+        if (kind() === 'transfer') Array.from(pt.options).forEach((o) => { o.disabled = false; });
+        if (pt.selectedOptions[0] && pt.selectedOptions[0].disabled) setSelect(pt, s === 'cash' ? '1' : '4');
+        toggleCheck();
 
-// Toggle check details based on payment method
-const toggleCheckDetails = () => {
-    const checkDetails = document.getElementById('checkDetails');
-    const isCash = document.getElementById('nakdan').checked;
-
-    checkDetails.style.display = isCash ? 'none' : 'block';
-};
-
-// Calculate totals
-const calculateTotal = () => {
-    const allcollectedmony = floatval(document.getElementById('allcollectedmony').value);
-    const alldeleverdmony = floatval(document.getElementById('alldeleverdmony').value);
-    let alltameenmony = floatval(document.getElementById('alltameenmony').value);
-    let allwaterdmony = floatval(document.getElementById('allwaterdmony').value);
-    const alnesbamonytotal = floatval(document.getElementById('alnesbamonytotal').value);
-    const alnesbamony = floatval(document.getElementById('alnesbamony').value);
-    const allexpensesdmony = floatval(document.getElementById('allexpensesdmony').value);
-
-    const addtameento = document.getElementById('addtameento').value;
-    const addwaterto = document.getElementById('addwaterto').value;
-
-    // Adjust insurance if not for owner
-    if (addtameento !== 'المالك') {
-        document.getElementById('alltameenmony').value = -Math.abs(alltameenmony);
-        alltameenmony = 0;
-    }
-
-    // Adjust water if not for owner
-    if (addwaterto !== 'المالك') {
-        document.getElementById('allwaterdmony').value = -Math.abs(allwaterdmony);
-        allwaterdmony = 0;
-    }
-
-    // Calculate reminder
-    let remindermony = allcollectedmony - alldeleverdmony;
-    remindermony = remindermony + alltameenmony + allwaterdmony;
-
-    // Calculate percentage
-    document.getElementById('alnesbamonytotal').value =
-        ((alnesbamony * (allcollectedmony + alltameenmony + allwaterdmony)) / 100).toFixed(2);
-
-    remindermony = remindermony - floatval(document.getElementById('alnesbamonytotal').value);
-    remindermony = remindermony - allexpensesdmony;
-
-    document.getElementById('allnotdeleverdmony').value = remindermony.toFixed(2);
-    document.getElementById('nonedeleverttomalek').value = remindermony.toFixed(2);
-};
-
-// Load property data
-const loadPropertyData = async (pageNum = 1) => {
-    const idaqar = document.getElementById('idaqar').value;
-
-    if (!idaqar) {
-        return;
-    }
-
-    // Build SQL for revenues
-    let sql = `SELECT iderad as 'رقم',
-               pymentdesription as 'بيـــــان الإيــراد',
-               (amount - mysa3ee) as 'المبلغ',
-               FROM_UNIXTIME(paymentdate,'%Y-%m-%d') as 'التاريخ',
-               tasfia as 'تصفية'
-               FROM eradat
-               WHERE tasfia='' AND idaqar='${idaqar}'`;
-
-    // Load insurance destination
-    const sqlAddTameen = `SELECT IF(addtameento='malek','المالك','المكتب') FROM amlak WHERE idaqar='${idaqar}'`;
-    ajaxmysqlrow(sqlAddTameen, 'addtameento');
-
-    // Load water destination
-    const sqlAddWater = `SELECT IF(addwaterto='malek','المالك','المكتب') FROM amlak WHERE idaqar='${idaqar}'`;
-    ajaxmysqlrow(sqlAddWater, 'addwaterto');
-
-    // Load collected money
-    const sqlCollected = `SELECT SUM(amount - mysa3ee - tamen - mywater) FROM eradat WHERE tasfia='' AND idaqar='${idaqar}'`;
-    ajaxmysqlrow(sqlCollected, 'allcollectedmony');
-
-    // Load delivered money
-    const sqlDelivered = `SELECT SUM(amount) FROM sanadsarf WHERE tasfia='' AND aqarid='${idaqar}'`;
-    ajaxmysqlrow(sqlDelivered, 'alldeleverdmony');
-
-    // Load expenses
-    const sqlExpenses = `SELECT SUM(amount) FROM masrofat WHERE  fund_source = 0 AND tasfia='' AND idaqar='${idaqar}'`;
-    ajaxmysqlrow(sqlExpenses, 'allexpensesdmony');
-
-    // Load insurance
-    const sqlTameen = `SELECT SUM(tamen) FROM eradat WHERE tasfia='' AND idaqar='${idaqar}'`;
-    ajaxmysqlrow(sqlTameen, 'alltameenmony');
-
-    // Load water
-    const sqlWater = `SELECT SUM(mywater) FROM eradat WHERE tasfia='' AND idaqar='${idaqar}'`;
-    ajaxmysqlrow(sqlWater, 'allwaterdmony');
-
-    // Load percentage
-    const sqlNesba = `SELECT IF(persentage < 3000, persentage/100, 0) FROM amlak WHERE idaqar='${idaqar}'`;
-    ajaxmysqlrow(sqlNesba, 'alnesbamony');
-
-    // Fill revenue grid
-    ajaxfillgrid(sql, 'containerid', true, pageNum);
-
-    // Build SQL for expenses
-    let sqlExpense = `SELECT idmasrof as 'رقم',
-                      (SELECT masrofkind FROM masrofattakweed WHERE masrofattakweed.idmasrofcod=masrofat.idmasrofcod) as 'النوع',
-                      payeddue as 'بيــــان المصــروف',
-                      amount as 'القيمة',
-                      FROM_UNIXTIME(payeddate,'%Y-%m-%d') as 'التاريخ'
-                      FROM masrofat
-                      WHERE tasfia='' AND idaqar='${idaqar}'`;
-
-    ajaxfillgrid(sqlExpense, 'containerid2', true, pageNum);
-
-    // Calculate totals after a delay
-    setTimeout(calculateTotal, 1000);
-};
-
-// Form submission handler
-document.addEventListener('DOMContentLoaded', () => {
-    const form = document.getElementById('formsandsarf');
-    const movement = document.getElementById('movement');
-    const idaqar = document.getElementById('idaqar');
-    const nakdan = document.getElementById('nakdan');
-    const checkan = document.getElementById('checkan');
-    const showConfirmBtn = document.getElementById('showConfirmBtn');
-    const cancelConfirmBtn = document.getElementById('cancelConfirmBtn');
-    const initialButtons = document.getElementById('initialButtons');
-    const confirmButtons = document.getElementById('confirmButtons');
-    const prevPage = document.getElementById('prevPage');
-    const nextPage = document.getElementById('nextPage');
-    const tajpagenum = document.getElementById('tajpagenum');
-    const viewSystemPoints = document.getElementById('viewSystemPoints');
-
-    // Movement change handler - Use jQuery for Select2
-    $('#movement').on('change', togglePropertySection);
-
-    // Property change handler - Use jQuery for Select2
-    $('#idaqar').on('change', function() {
-        loadPropertyData();
-    });
-
-    // Payment method change handlers
-    nakdan.addEventListener('change', toggleCheckDetails);
-    checkan.addEventListener('change', toggleCheckDetails);
-
-    // Show confirmation buttons
-    showConfirmBtn.addEventListener('click', () => {
-        initialButtons.style.display = 'none';
-        confirmButtons.style.display = 'flex';
-    });
-
-    // Cancel confirmation
-    cancelConfirmBtn.addEventListener('click', () => {
-        confirmButtons.style.display = 'none';
-        initialButtons.style.display = 'flex';
-    });
-
-    // Pagination handlers
-    prevPage.addEventListener('click', () => {
-        let page = intval(tajpagenum.value) - 1;
-        if (page < 1) return;
-        tajpagenum.value = page;
-        loadPropertyData(page);
-    });
-
-    nextPage.addEventListener('click', () => {
-        const containerid = document.getElementById('containerid');
-        if (!containerid.innerHTML) return;
-
-        let page = intval(tajpagenum.value) + 1;
-        tajpagenum.value = page;
-        loadPropertyData(page);
-    });
-
-    tajpagenum.addEventListener('keyup', (e) => {
-        if (e.key === 'Enter') {
-            loadPropertyData(intval(tajpagenum.value));
+        const from = kind() === 'transfer' ? (s === 'cash' ? 'الصندوق' : 'البنك') : (s === 'cash' ? 'الصندوق' : 'البنك');
+        let to = kind() === 'transfer' ? (s === 'cash' ? 'البنك' : 'الصندوق') : k.to;
+        let extra = '';
+        if (kind() === 'expense') {
+            const cat = $id('idmasrofcod') && $id('idmasrofcod').selectedOptions[0];
+            if (cat && cat.dataset.salary === '1') to = 'الرواتب والأجور';
+            if ($id('suppliervatnumber') && $id('suppliervatnumber').value.trim() && num($id('expense_vat').value) > 0) extra = ' + <span class="ss-acc">ضريبة المدخلات</span>';
         }
-    });
+        $id('flowLine').innerHTML = '<i class="bi bi-journal-text"></i> القيد: مدين <span class="ss-acc">' + esc(to) + '</span>' + extra + ' / دائن <span class="ss-acc">' + esc(from) + '</span>';
 
-    // View system points handler
-    viewSystemPoints.addEventListener('click', (e) => {
-        e.preventDefault();
-        const aqarId = idaqar.value;
-        const aqarName = idaqar.options[idaqar.selectedIndex].text;
+        show($id('ownerSection'), isOwner());
+        show($id('expenseSection'), kind() === 'expense');
+        show($id('helpCard'), isOwner());
+        show($id('balanceCard'), isOwner());
+        show($id('detailsCard'), isOwner() && !!balance);
+        show($id('payAllBtn'), isOwner() && !!balance && balance.totals.available > 0);
+        $id('detailsStep').textContent = (isOwner() || kind() === 'expense') ? '3' : '2';
+        updateAfter();
+    }
 
-        if (aqarId) {
-            window.location.href = `stat_point.hnt?idaqar=${aqarId}&aqarname=${encodeURIComponent(aqarName)}`;
+    function toggleCheck() {
+        show($id('checkDetails'), $id('payment_type').value === '2');
+    }
+
+    function row(label, value) { return '<span class="ss-chip">' + esc(label) + ': ' + esc(value) + '</span>'; }
+
+    function renderBalance(data) {
+        balance = data;
+        const t = data.totals, p = data.property;
+        $id('propertyChips').innerHTML = row('المالك', p.owner || '—') + row('أتعاب الإدارة', p.rate + '%') + row('ضريبة الإيجار يقدمها', p.vat_filed_by)
+            + row('المياه لـ', p.water_to) + row('التأمين لـ', p.insurance_to);
+        $id('bCollected').textContent = money(t.collected);
+        $id('hReceipts').textContent = data.receipts.length + ' تحصيل';
+        $id('bOffice').textContent = minus(t.office_part);
+        $id('bVat').textContent = minus(t.office_vat);
+        show($id('rowVat'), t.office_vat > 0);
+        $id('bFee').textContent = minus(t.fee);
+        $id('hFee').textContent = p.rate + '% من الإيجار';
+        $id('bNet').textContent = money(t.owner_net);
+        $id('bCredits').textContent = '+' + money(t.credits);
+        show($id('rowCredits'), t.credits > 0);
+        $id('bExpenses').textContent = minus(t.expenses);
+        $id('bAdvances').textContent = minus(t.advances);
+        $id('bAvailable').textContent = money(t.available) + ' ' + CURRENCY;
+        const warn = [];
+        if (data.warnings) warn.push(data.warnings + ' تحصيل تفاصيله تحتاج مراجعة (يظهر في الجدول).');
+        if (t.available < 0.01) warn.push('لا يوجد رصيد مستحق للمالك حالياً.');
+        $id('balanceWarn').innerHTML = warn.map(esc).join('<br>');
+        show($id('balanceWarn'), warn.length > 0);
+        show($id('balanceEmpty'), false);
+        show($id('balanceBody'), true);
+        const name = $id('idaqar').selectedOptions[0] ? $id('idaqar').selectedOptions[0].text : '';
+        $id('viewSystemPoints').href = 'stat_point.hnt?idaqar=' + p.id + '&aqarname=' + encodeURIComponent(name);
+        $id('ownerStatement').href = 'kashf_7esabmalek.hnt?idaqar=' + p.id;
+        if (!$id('mostafeed').value && p.owner) $id('mostafeed').value = p.owner;
+
+        $id('cReceipts').textContent = data.receipts.length;
+        $id('cExpenses').textContent = data.expenses.length;
+        $id('cAdvances').textContent = data.advances.length;
+        $id('receiptsBox').innerHTML = data.receipts.length ? '<table class="table table-sm table-hover ss-table"><thead><tr><th>رقم</th><th>التاريخ</th><th>البيان</th><th class="ss-amt">المحصل</th><th class="ss-amt">حصة المكتب</th><th class="ss-amt">ضريبة للمكتب</th><th class="ss-amt">الأتعاب</th><th class="ss-amt">صافي المالك</th></tr></thead><tbody>'
+            + data.receipts.map((r) => '<tr><td>' + r.iderad + (r.warnings.length ? ' <i class="bi bi-exclamation-triangle-fill text-warning" title="' + esc(r.warnings.join('، ')) + '"></i>' : '') + '</td><td>' + esc(r.date) + '</td><td>' + esc(r.description) + (r.tenant ? '<div class="small text-muted">' + esc(r.tenant) + '</div>' : '') + '</td><td class="ss-amt">' + money(r.amount) + '</td><td class="ss-amt">' + money(r.office_part) + '</td><td class="ss-amt">' + money(r.office_vat) + '</td><td class="ss-amt">' + money(r.fee) + '</td><td class="ss-amt fw-bold">' + money(r.owner_net) + '</td></tr>').join('')
+            + '</tbody><tfoot><tr><td colspan="3">الإجمالي</td><td class="ss-amt">' + money(t.collected) + '</td><td class="ss-amt">' + money(t.office_part) + '</td><td class="ss-amt">' + money(t.office_vat) + '</td><td class="ss-amt">' + money(t.fee) + '</td><td class="ss-amt">' + money(t.owner_net) + '</td></tr></tfoot></table>'
+            : '<div class="ss-empty">لا توجد تحصيلات غير مسلمة</div>';
+        $id('expensesBox').innerHTML = data.expenses.length ? '<table class="table table-sm table-hover ss-table"><thead><tr><th>رقم</th><th>التاريخ</th><th>البيان</th><th class="ss-amt">المبلغ</th></tr></thead><tbody>'
+            + data.expenses.map((e) => '<tr><td>' + e.id + '</td><td>' + esc(e.date) + '</td><td>' + esc(e.description) + '</td><td class="ss-amt">' + money(e.amount) + '</td></tr>').join('')
+            + '</tbody><tfoot><tr><td colspan="3">الإجمالي</td><td class="ss-amt">' + money(t.expenses) + '</td></tr></tfoot></table>'
+            : '<div class="ss-empty">لا توجد مصروفات غير مخصومة</div>';
+        $id('advancesBox').innerHTML = data.advances.length ? '<table class="table table-sm table-hover ss-table"><thead><tr><th>سند</th><th>التاريخ</th><th>البيان</th><th>المستفيد</th><th class="ss-amt">المبلغ</th></tr></thead><tbody>'
+            + data.advances.map((a) => '<tr><td><a href="selectprintform.hnt?formtype=paymentvaoucher&id=' + a.id + '" target="_blank">' + a.id + '</a></td><td>' + esc(a.date) + '</td><td>' + esc(a.description) + '</td><td>' + esc(a.beneficiary) + '</td><td class="ss-amt">' + money(a.amount) + '</td></tr>').join('')
+            + '</tbody><tfoot><tr><td colspan="4">الإجمالي</td><td class="ss-amt">' + money(t.advances) + '</td></tr></tfoot></table>'
+            : '<div class="ss-empty">لا توجد دفعات تحت الحساب</div>';
+        syncMovement();
+    }
+
+    async function loadBalance() {
+        const id = $id('idaqar').value;
+        balance = null;
+        show($id('balanceBody'), false);
+        show($id('detailsCard'), false);
+        show($id('balanceEmpty'), !id);
+        syncMovement();
+        if (!id) return;
+        const mine = ++balanceRequest;
+        show($id('balanceSpin'), true);
+        try {
+            const body = new FormData();
+            body.append('ajax', '1'); body.append('action', 'owner_balance'); body.append('aqarid', id);
+            const res = await fetch('sanad_sarf.hnt', { method: 'POST', body, credentials: 'same-origin' });
+            const data = await res.json();
+            if (mine !== balanceRequest) return;
+            if (!data.success) throw new Error(data.message || 'تعذر حساب الرصيد');
+            renderBalance(data);
+        } catch (e) {
+            if (mine !== balanceRequest) return;
+            $id('balanceEmpty').innerHTML = '<span class="text-danger"><i class="bi bi-exclamation-triangle me-1"></i>' + esc(e.message || 'تعذر حساب الرصيد') + '</span>';
+            show($id('balanceEmpty'), true);
+        } finally {
+            if (mine === balanceRequest) show($id('balanceSpin'), false);
+        }
+    }
+
+    function updateAfter() {
+        const wrap = $id('afterLineWrap'), line = $id('afterLine');
+        if (!isOwner() || !balance) { show(wrap, false); return; }
+        const amount = num($id('amount').value), available = balance.totals.available;
+        if (amount <= 0) { show(wrap, false); return; }
+        const rest = Math.round((available - amount) * 100) / 100;
+        if (rest < -0.01) {
+            line.className = 'ss-after over';
+            line.innerHTML = '<i class="bi bi-x-octagon me-1"></i>المبلغ أكبر من الرصيد المستحق (' + money(available) + ').';
+        } else if (Math.abs(rest) <= 0.01) {
+            line.className = 'ss-after full';
+            line.innerHTML = '<i class="bi bi-flag-fill me-1"></i>صرف كامل الرصيد: سيتم تصفية العقار وتسليم كل التحصيلات والمصروفات والدفعات السابقة.';
         } else {
-            alert('الرجاء اختيار عقار أولاً');
+            line.className = 'ss-after part';
+            line.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>دفعة تحت الحساب. يتبقى للمالك <strong dir="ltr">' + money(rest) + '</strong> ' + esc(CURRENCY) + '.';
         }
+        show(wrap, true);
+    }
+
+    function validate() {
+        const amount = num($id('amount').value);
+        if (amount < 0.01) return 'أدخل المبلغ.';
+        if (!$id('sanadate').value.trim()) return 'أدخل تاريخ الصرف.';
+        if (kind() === 'expense') {
+            if (!$id('idmasrofcod') || !$id('idmasrofcod').value) return 'اختر تصنيف المصروف.';
+            if (!$id('mostafeed').value.trim()) return 'اكتب اسم المستفيد.';
+            if (num($id('expense_vat').value) >= amount) return 'الضريبة يجب أن تكون أقل من المبلغ.';
+        }
+        if (isOwner()) {
+            if (!$id('idaqar').value) return 'اختر العقار.';
+            if (!balance) return 'انتظر حتى يتم حساب رصيد المالك.';
+            if (amount > balance.totals.available + 0.01) return 'المبلغ أكبر من الرصيد المستحق للمالك (' + money(balance.totals.available) + ').';
+        }
+        return '';
+    }
+
+    function confirmMessage() {
+        const amount = money($id('amount').value);
+        const kindText = document.querySelector('input[name="kind"]:checked + label').childNodes[1].textContent.trim();
+        let text = 'سيتم إدراج سند صرف بمبلغ <strong dir="ltr">' + amount + '</strong> ' + esc(CURRENCY) + ' — ' + esc(kindText) + '.';
+        if (isOwner() && balance) {
+            const rest = balance.totals.available - num($id('amount').value);
+            text += Math.abs(rest) <= 0.01 ? '<br><strong>سيتم تصفية العقار.</strong>' : '<br>دفعة تحت الحساب، يتبقى ' + money(rest) + '.';
+        }
+        return text;
+    }
+
+    document.querySelectorAll('input[name="kind"], input[name="source"]').forEach((el) => el.addEventListener('change', syncMovement));
+    if (jq) {
+        jq('#idaqar').on('change', loadBalance);
+        jq('#payment_type').on('change', toggleCheck);
+        jq('#idmasrofcod').on('change', syncMovement);
+    } else {
+        $id('idaqar').addEventListener('change', loadBalance);
+        $id('payment_type').addEventListener('change', toggleCheck);
+    }
+    $id('amount').addEventListener('input', updateAfter);
+    if ($id('suppliervatnumber')) $id('suppliervatnumber').addEventListener('input', syncMovement);
+    if ($id('expense_vat')) $id('expense_vat').addEventListener('input', syncMovement);
+    if ($id('vat15')) $id('vat15').addEventListener('click', (e) => { e.preventDefault(); const a = num($id('amount').value); $id('expense_vat').value = a > 0 ? (a * 15 / 115).toFixed(2) : ''; syncMovement(); });
+    $id('payAllBtn').addEventListener('click', () => { if (balance) { $id('amount').value = balance.totals.available.toFixed(2); updateAfter(); } });
+
+    $id('showConfirmBtn').addEventListener('click', () => {
+        const error = validate();
+        if (error) { alert(error); return; }
+        $id('confirmText').innerHTML = confirmMessage();
+        show($id('initialButtons'), false);
+        show($id('confirmButtons'), true);
     });
+    $id('cancelConfirmBtn').addEventListener('click', () => { show($id('confirmButtons'), false); show($id('initialButtons'), true); });
+    $id('viewSystemPoints').addEventListener('click', (e) => { if (!balance) { e.preventDefault(); alert('الرجاء اختيار عقار أولاً'); } });
 
-    // Form submission
-    form.addEventListener('submit', async (e) => {
+    $id('formsandsarf').addEventListener('submit', async (e) => {
         e.preventDefault();
-
-        // Validation
-        const amount = floatval(document.getElementById('amount').value);
-        if (amount < 1) {
-            alert('لم تقم بإدخال مبلغ');
-            return;
-        }
-
-        const movementVal = intval(movement.value);
-        if (movementVal == 3 || movementVal == 4) {
-            const allnotdeleverdmony = floatval(document.getElementById('allnotdeleverdmony').value);
-            if (amount > allnotdeleverdmony) {
-                alert('المبلغ المدخل أكبر من المبلغ المتاح في حساب العميل');
+        const error = validate();
+        if (error) { alert(error); return; }
+        const btn = $id('submitBtn');
+        btn.disabled = true;
+        try {
+            const body = new FormData($id('formsandsarf'));
+            if (kind() === 'expense') body.append('action', 'office_expense');
+            const res = await fetch('sanad_sarf.hnt', { method: 'POST', body, credentials: 'same-origin' });
+            const result = await res.json();
+            if (result.success && kind() === 'expense') {
+                window.location.href = 'sanad_sarf.hnt?expense=' + encodeURIComponent(result.expense_id);
                 return;
             }
-        }
-
-        // Submit via AJAX
-        const formData = new FormData(form);
-
-        try {
-            const response = await fetch(window.location.href, {
-                method: 'POST',
-                body: formData
-            });
-
-            const result = await response.json();
-
             if (result.success) {
-                // Redirect to success page
-                let redirectUrl = `sanad_sarf.hnt?shwome=${result.sanad_id}`;
-                if (result.reminder) {
-                    redirectUrl += `&reminder=${result.reminder}`;
-                }
-                if (result.nethampoint) {
-                    redirectUrl += `&nethampoint=${result.nethampoint}`;
-                }
-                window.location.href = redirectUrl;
-            } else {
-                alert(result.message || 'حدث خطأ أثناء الحفظ');
+                let url = 'sanad_sarf.hnt?shwome=' + encodeURIComponent(result.sanad_id);
+                if (isOwner()) url += '&closed=' + (result.closed ? 1 : 0) + '&remaining=' + encodeURIComponent(result.remaining || 0);
+                window.location.href = url;
+                return;
             }
-        } catch (error) {
-            console.error('Error:', error);
+            alert(result.message || 'حدث خطأ أثناء الحفظ');
+            if (isOwner()) loadBalance();
+        } catch (err) {
+            console.error(err);
             alert('حدث خطأ أثناء الحفظ');
         }
+        btn.disabled = false;
+        show($id('confirmButtons'), false);
+        show($id('initialButtons'), true);
     });
 
-    // Auto-calculate totals every 2 seconds
-    setInterval(calculateTotal, 2000);
-
-    // Initialize
-    togglePropertySection();
-    toggleCheckDetails();
-});
+    // Opened from a delivery page for one property
+    <?php if ($ownerMode) { ?>
+    $id('kindOwner').checked = true;
+    <?php } ?>
+    syncMovement();
+    if (isOwner() && $id('idaqar').value) loadBalance();
+})();
 </script>
-
 
 <?php require('../../../foter.hnt'); ?>
