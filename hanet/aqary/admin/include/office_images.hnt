@@ -1,0 +1,76 @@
+<?php
+/**
+ * Office stamp / signature images used by the print templates (admin/word/*.tpl):
+ *   admin/images/stampimage.png, admin/images/signaturerimage.png
+ * They are uploaded in admin/replacelogo.hnt. When a company has not uploaded them, a 1x1
+ * transparent PNG stands in, so the templates do not request a missing file (404).
+ * The placeholder counts as "not uploaded" everywhere (previews, contract output), and
+ * report_header.hnt hides it so the page layout is the same as with no image.
+ */
+
+if (!function_exists('aqaryOfficeImageNames')) {
+
+    /** File names (without .png) of the office images */
+    function aqaryOfficeImageNames(): array
+    {
+        return array('stampimage', 'signaturerimage');
+    }
+
+    /** 1x1 fully transparent PNG */
+    function aqaryOfficeImagePlaceholder(): string
+    {
+        return base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==');
+    }
+
+    /** admin/images folder */
+    function aqaryOfficeImageDir(): string
+    {
+        return dirname(__DIR__) . DIRECTORY_SEPARATOR . 'images';
+    }
+
+    /** True when the file is the stand-in written by this helper */
+    function aqaryOfficeImageIsPlaceholder(string $path): bool
+    {
+        if (!is_file($path)) return false;
+        $size = @filesize($path);
+        if ($size === false || $size > 200) return false;
+        return @file_get_contents($path) === aqaryOfficeImagePlaceholder();
+    }
+
+    /** True when a real image was uploaded (not missing, not the placeholder) */
+    function aqaryOfficeImageUploaded(string $path): bool
+    {
+        return is_file($path) && !aqaryOfficeImageIsPlaceholder($path);
+    }
+
+    /** Write the placeholder in place of one image (missing or deleted). Returns true on success. */
+    function aqaryOfficeImageResetPlaceholder(string $path): bool
+    {
+        return @file_put_contents($path, aqaryOfficeImagePlaceholder(), LOCK_EX) !== false;
+    }
+
+    /**
+     * Create the placeholder for every office image that does not exist. An uploaded image is never
+     * touched. Returns the list of files created; errors are returned in $errors, never thrown.
+     */
+    function aqaryOfficeImagesEnsure(?array &$errors = null): array
+    {
+        $errors = array();
+        $created = array();
+        $dir = aqaryOfficeImageDir();
+        if (!is_dir($dir) || !is_writable($dir)) {
+            $errors[] = 'Office images folder is missing or not writable: ' . $dir;
+            return $created;
+        }
+        foreach (aqaryOfficeImageNames() as $name) {
+            $path = $dir . DIRECTORY_SEPARATOR . $name . '.png';
+            if (file_exists($path)) continue;
+            if (aqaryOfficeImageResetPlaceholder($path)) {
+                $created[] = $name . '.png';
+            } else {
+                $errors[] = 'Cannot write ' . $path;
+            }
+        }
+        return $created;
+    }
+}

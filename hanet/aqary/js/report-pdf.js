@@ -26,6 +26,7 @@
     var MARGIN = 10;               // mm, white margin around every page
     var GAP = 3;                   // mm between header / content / footer
     var PAGE_NO_H = 6;             // mm for "صفحة x من y"
+    var STRIP_TIMEOUT = 90000;     // ms for drawing one strip (slow machine, many pictures)
 
     function loadScript(src, globalName) {
         if (window[globalName]) return Promise.resolve(window[globalName]);
@@ -73,14 +74,24 @@
                              transform: y0 ? 'translateY(-' + y0 + 'px)' : 'none', transformOrigin: 'top left' }
                 };
                 chain = chain.then(function () {
-                    return h2i.toCanvas(el, opts).catch(function (err) {
+                    return withTimeout(h2i.toCanvas(el, opts), STRIP_TIMEOUT, 'Drawing').catch(function (err) {
                         // Report and carry on: draw this strip again with every picture blanked
                         // (same size, so the layout and the page cuts do not move)
                         issues.push('تعذر رسم بعض الصور في الجزء ' + (strips.length + 1) + ' — أُكمل الملف بدونها');
-                        if (window.console) console.warn('ReportPdf strip retry:', err);
+                        if (window.console) console.warn('ReportPdf strip retry:', asError(err, el));
                         var restore = patchBrokenImages(el, true);
-                        return h2i.toCanvas(el, opts).finally(restore);
-                    }).then(function (c) { strips.push({ y: y0, h: h, canvas: c }); });
+                        return withTimeout(h2i.toCanvas(el, opts), STRIP_TIMEOUT, 'Drawing').then(function (c) {
+                            restore();
+                            return c;
+                        }, function (err2) {
+                            var e = asError(err2, el);   // diagnose while the pictures are still blanked
+                            restore();
+                            throw e;
+                        });
+                    }).then(function (c) {
+                        if (!c || !c.width || !c.height) throw new Error('Drawing returned an empty picture');
+                        strips.push({ y: y0, h: h, canvas: c });
+                    });
                 });
             })(y);
         }
@@ -176,7 +187,8 @@
                 issues.push('تعذر تحميل صورة: ' + decodeURIComponent(src.split('?')[0].split('/').pop() || src));
             }
             var r = img.getBoundingClientRect();
-            undo.push([img, src, img.style.width, img.style.height, img.getAttribute('srcset')]);
+            // keep the exact attributes (style may be missing, srcset may be missing) to put back
+            undo.push([img, src, img.getAttribute('style'), img.getAttribute('srcset')]);
             img.style.width = r.width + 'px';
             img.style.height = r.height + 'px';
             img.removeAttribute('srcset');
@@ -184,10 +196,11 @@
         });
         return function () {
             undo.forEach(function (u) {
-                if (u[1] === null) u[0].removeAttribute('src'); else u[0].setAttribute('src', u[1]);
-                if (u[4] !== null) u[0].setAttribute('srcset', u[4]);
-                u[0].style.width = u[2];
-                u[0].style.height = u[3];
+                try {
+                    if (u[1] === null) u[0].removeAttribute('src'); else u[0].setAttribute('src', u[1]);
+                    if (u[3] !== null) u[0].setAttribute('srcset', u[3]);
+                    if (u[2] === null) u[0].removeAttribute('style'); else u[0].setAttribute('style', u[2]);
+                } catch (e) { /* image removed meanwhile */ }
             });
         };
     }
@@ -215,6 +228,153 @@
         };
     }
 
+    /**
+     * The drawing goes through XML (SVG foreignObject). HTML accepts things XML does not, and
+     * any one of them makes the whole drawing fail ("[object Event]"). Typical sources are
+     * user-edited templates and text pasted from Word:
+     *   - stray attribute names, e.g. a non-breaking space inside a tag: <table border="0"  align>
+     *     or a quote: <td width=10">; Word attributes with an undeclared prefix (o:spid, v:shape)
+     *   - elements with a prefix or invalid name: <o:p>, <st1:place>, <w:sdt>
+     *   - control characters (U+0000-U+001F except tab/newline) or lone surrogates in text or values
+     * Fix them on the live page while drawing (nothing visible changes) and return a function
+     * that puts everything back exactly.
+     */
+    var NAME_START = 'A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD';
+    var XML_NAME = new RegExp('^[' + NAME_START + '][' + NAME_START + '\\-.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040]*$');
+    var BAD_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    var HTML_NS = 'http://www.w3.org/1999/xhtml';
+
+    function cleanChars(s) {
+        if (!BAD_CHARS.test(s)) return s;
+        var out = '';
+        for (var i = 0; i < s.length; i++) {
+            var c = s.charCodeAt(i);
+            if (c >= 0xD800 && c <= 0xDBFF) {   // keep a surrogate only as a full pair
+                var d = s.charCodeAt(i + 1);
+                if (d >= 0xDC00 && d <= 0xDFFF) { out += s[i] + s[i + 1]; i++; }
+                continue;
+            }
+            if (c >= 0xDC00 && c <= 0xDFFF) continue;
+            if ((c < 0x20 && c !== 9 && c !== 10 && c !== 13) || c === 0xFFFE || c === 0xFFFF) { out += ' '; continue; }
+            out += s[i];
+        }
+        return out;
+    }
+
+    function xmlSafe(root) {
+        var undo = [];   // functions, run in reverse order
+        try {
+            // 1. Elements with names XML cannot take (only HTML ones; SVG/MathML keep their namespaces)
+            var renamed = [];
+            root.querySelectorAll('*').forEach(function (el) {
+                if (el.namespaceURI !== HTML_NS) return;
+                if (el.localName.indexOf(':') === -1 && XML_NAME.test(el.localName)) return;
+                renamed.push(el);
+            });
+            renamed.reverse().forEach(function (el) {   // innermost first, so nested ones stay in place
+                try {
+                    var rep = document.createElement('span');
+                    var css = window.getComputedStyle(el);
+                    rep.style.display = css.display;
+                    for (var i = 0; i < el.attributes.length; i++) {
+                        var a = el.attributes[i];
+                        if (a.name.indexOf(':') === -1 && XML_NAME.test(a.name)) rep.setAttribute(a.name, a.value);
+                    }
+                    if (el.getAttribute('style')) rep.style.cssText = el.getAttribute('style') + ';display:' + css.display;
+                    var parent = el.parentNode;
+                    while (el.firstChild) rep.appendChild(el.firstChild);
+                    parent.replaceChild(rep, el);
+                    undo.push(function () {
+                        while (rep.firstChild) el.appendChild(rep.firstChild);
+                        if (rep.parentNode) rep.parentNode.replaceChild(el, rep);
+                    });
+                } catch (e) { if (window.console) console.warn('ReportPdf xmlSafe element:', e); }
+            });
+
+            // 2. Attributes: invalid names are removed, invalid characters in values are blanked
+            root.querySelectorAll('*').forEach(function (el) {
+                var list = Array.prototype.slice.call(el.attributes);
+                var removedAny = false;
+                list.forEach(function (a) {
+                    try {
+                        var badName = a.namespaceURI === null && (a.name.indexOf(':') !== -1 || !XML_NAME.test(a.name));
+                        if (badName) {
+                            el.removeAttributeNode(a);
+                            removedAny = true;
+                            return;
+                        }
+                        var v = cleanChars(a.value);
+                        if (v !== a.value) {
+                            var old = a.value;
+                            a.value = v;
+                            undo.push(function () { a.value = old; });
+                        }
+                    } catch (e) { if (window.console) console.warn('ReportPdf xmlSafe attribute:', e); }
+                });
+                if (removedAny) {
+                    // Put the same attribute objects back in their original order
+                    undo.push(function () {
+                        Array.prototype.slice.call(el.attributes).forEach(function (a) { el.removeAttributeNode(a); });
+                        list.forEach(function (a) { try { el.setAttributeNode(a); } catch (e) { /* ignore */ } });
+                    });
+                }
+            });
+
+            // 3. Text: control characters become spaces, lone surrogates are dropped
+            var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), n;
+            while ((n = walker.nextNode())) {
+                var t = cleanChars(n.data);
+                if (t !== n.data) {
+                    (function (node, old) {
+                        node.data = t;
+                        undo.push(function () { node.data = old; });
+                    })(n, n.data);
+                }
+            }
+        } catch (e) {
+            if (window.console) console.warn('ReportPdf xmlSafe:', e);
+        }
+        return function () {
+            for (var i = undo.length - 1; i >= 0; i--) {
+                try { undo[i](); } catch (e) { /* node moved meanwhile */ }
+            }
+        };
+    }
+
+    // When a drawing still fails, find out why: the same XML the drawing uses, parsed
+    function xmlProblem(el) {
+        try {
+            var x = new XMLSerializer().serializeToString(el);
+            var d = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject>' + x + '</foreignObject></svg>', 'image/svg+xml');
+            var pe = d.getElementsByTagName('parsererror')[0];
+            if (!pe) return '';
+            var msg = (pe.textContent || '').replace(/\s+/g, ' ').trim();
+            var m = /line (\d+) at column (\d+)/.exec(msg);
+            if (m) {
+                var line = ('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject>' + x).split('\n')[+m[1] - 1] || '';
+                msg += ' :: ' + line.substr(Math.max(0, +m[2] - 60), 120).trim();
+            }
+            return msg.slice(0, 400);
+        } catch (e) { return ''; }
+    }
+
+    // html-to-image rejects with a DOM Event when its SVG picture cannot load: turn it into an Error
+    function asError(err, el) {
+        if (err instanceof Error) return err;
+        var why = el ? xmlProblem(el) : '';
+        var e = new Error('Drawing the report failed' + (why ? ' (invalid XML: ' + why + ')' : (err && err.type ? ' (' + err.type + ')' : '')));
+        e.original = err;
+        return e;
+    }
+
+    // Reject a promise that does not settle in ms (a picture that never loads must not hang the button)
+    function withTimeout(p, ms, what) {
+        return new Promise(function (resolve, reject) {
+            var t = setTimeout(function () { reject(new Error(what + ' timed out after ' + Math.round(ms / 1000) + 's')); }, ms);
+            p.then(function (v) { clearTimeout(t); resolve(v); }, function (e) { clearTimeout(t); reject(e); });
+        });
+    }
+
     function sectionBox(table, section) {
         if (!section || !section.getClientRects().length) return null;
         var t = table.getBoundingClientRect().top, r = section.getBoundingClientRect();
@@ -222,7 +382,16 @@
         return { top: r.top - t, bottom: r.bottom - t, height: r.height };
     }
 
+    // One drawing at a time: each one changes the page briefly and puts it back,
+    // so two at once (PDF + share pressed together) must not overlap
+    var queue = Promise.resolve();
     function generate(opts) {
+        var run = queue.then(function () { return generateOne(opts); });
+        queue = run.catch(function () { /* next job runs anyway */ });
+        return run;
+    }
+
+    function generateOne(opts) {
         var table = document.getElementById('main_report_data');
         if (!table) return Promise.reject(new Error('main_report_data not found'));
         return imagesSettled(table, 3000).then(function () {
@@ -231,6 +400,8 @@
             } catch (e) {
                 return Promise.reject(e);   // setup error: report it like any other failure
             }
+        }).catch(function (err) {
+            throw asError(err);   // callers always get an Error with a readable message
         });
     }
 
@@ -244,9 +415,13 @@
         hideStyle.textContent = '#main_report_data .screenonly, #main_report_data .np { display: none !important; }';
         document.head.appendChild(hideStyle);
         var issues = [];   // problems reported to the user; the file is still made
-        var restoreImages = function () {}, restoreComments = function () {};
+        var restoreImages = function () {}, restoreComments = function () {}, restoreXml = function () {};
         // Put the page back as it was (each step on its own, so one failure does not skip the rest)
+        var cleaned = false;
         var cleanup = function () {
+            if (cleaned) return;
+            cleaned = true;
+            try { restoreXml(); } catch (e) { if (window.console) console.warn('ReportPdf restore markup:', e); }
             try { restoreImages(); } catch (e) { if (window.console) console.warn('ReportPdf restore images:', e); }
             try { restoreComments(); } catch (e) { if (window.console) console.warn('ReportPdf restore comments:', e); }
             try { hideStyle.remove(); } catch (e) { /* already gone */ }
@@ -256,8 +431,10 @@
         try {
             restoreImages = patchBrokenImages(table, false, issues);
             restoreComments = removeComments(table);
+            restoreXml = xmlSafe(table);
             cssW = table.getBoundingClientRect().width;
             cssH = table.scrollHeight;
+            if (!(cssW >= 1) || !(cssH >= 1)) throw new Error('main_report_data has no size (hidden?)');
             head = sectionBox(table, table.tHead);
             foot = sectionBox(table, table.tFoot);
             bodyTop = head ? head.bottom : 0;
@@ -380,6 +557,8 @@
         capture: function (el, cssW, cssH, issues) { return loadScript(BASE + "html-to-image-1.11.11.min.js", "htmlToImage").then(function (h2i) { return capture(el, h2i, cssW, cssH, issues); }); },
         patchBrokenImages: patchBrokenImages,
         imagesSettled: imagesSettled,
+        xmlSafe: xmlSafe,          // also used by tests: returns the restore function
+        xmlProblem: xmlProblem,    // '' when the element serializes to valid XML
         // Short notice after the file was made, listing what went wrong (deduplicated)
         reportIssues: function (issues) {
             var list = (issues || []).filter(function (v, i, a) { return a.indexOf(v) === i; });
