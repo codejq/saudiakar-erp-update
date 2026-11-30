@@ -1,0 +1,352 @@
+<input
+  type="button"
+  class="button green uifont18"
+  value="ملء الشاشة"
+  id="FullScreenMap"
+  style="position: relative; z-index: 1001; margin-bottom: 10px;"
+/>
+<div class="t-googlemap col_12" id="map_canvas" style="height: 600px"></div>
+
+<?php if (!isset($cashforpdf) || !$cashforpdf) { ?>
+<!-- Include Leaflet CSS and JS -->
+<link
+  rel="stylesheet"
+  href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- jQuery only if the page has none: loading a second copy replaces the page's jQuery
+     and drops jQuery UI ($(...).button / .dialog is not a function) -->
+<script>window.jQuery || document.write('<script src="https://code.jquery.com/jquery-3.6.0.min.js"><\/script>');</script>
+<?php } ?>
+
+<script type="text/javascript">
+  var map;
+  var markers = [];
+  var poly;
+  var polyPath = [];
+  var polyInfoWindow;
+  var mainlat = <?=$mainlat;?>;
+  var mainlng = <?=$mainlng;?>;
+  var CarInfoWindow;
+  var mainMarker; // Store reference to main marker
+
+  function initialize() {
+      // Default coordinates for Saudi Arabia (Mecca region)
+      var defaultLat = 21.583061886336214;
+      var defaultLng = 39.20806601643562;
+      var isDefaultLocation = (mainlat === defaultLat && mainlng === defaultLng);
+
+      // Initialize Leaflet map
+      map = L.map('map_canvas').setView([mainlat, mainlng], 15);
+
+      // Add OpenStreetMap tile layer
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+      }).addTo(map);
+
+      // Add a draggable marker at the center
+      mainMarker = L.marker([mainlat, mainlng], {
+          draggable: true,
+          icon: L.icon({
+              iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-blue.png',
+              iconSize: [25, 41],
+              iconAnchor: [12, 41]
+          })
+      }).addTo(map);
+
+      // Add popup to the marker
+      mainMarker.bindPopup('<b>الموقع</b>').openPopup();
+
+      // Initialize polygon
+      poly = L.polygon([], {
+          color: '#ff0000',
+          weight: 3,
+          opacity: 1.0,
+          fillColor: '#D555FF'
+      }).addTo(map);
+
+      // Add click event to map for adding points
+      map.on('click', addPoint);
+
+      // Draw existing polygon from PHP variable
+      var polygonArray = new Array(<?=$PolygonArray;?>);
+      createEditablePolygon(polygonArray);
+
+      // Try to get user's current location for new properties (no existing polygon)
+      var hasExistingPolygon = polygonArray.length > 0 && polygonArray[0] !== undefined;
+
+      if (!hasExistingPolygon && navigator.geolocation) {
+          console.log('Requesting geolocation permission...');
+          mainMarker.bindPopup('<b>جاري تحديد موقعك...</b>').openPopup();
+
+          navigator.geolocation.getCurrentPosition(
+              function(position) {
+                  // Success - update map to user's location
+                  var userLat = position.coords.latitude;
+                  var userLng = position.coords.longitude;
+
+                  console.log('✓ Location detected:', userLat, userLng);
+                  console.log('Accuracy:', position.coords.accuracy, 'meters');
+
+                  mainlat = userLat;
+                  mainlng = userLng;
+
+                  // Update map view
+                  map.setView([userLat, userLng], 16);
+
+                  // Update marker position
+                  mainMarker.setLatLng([userLat, userLng]);
+                  mainMarker.bindPopup(
+                      '<b>موقعك الحالي</b><br>' +
+                      '<small>الدقة: ' + Math.round(position.coords.accuracy) + ' متر</small>'
+                  ).openPopup();
+
+                  // Update center coordinates in form
+                  if ($('#center_x').length) $('#center_x').val(userLat);
+                  if ($('#center_y').length) $('#center_y').val(userLng);
+              },
+              function(error) {
+                  // Error or denied - keep default location
+                  console.error('✗ Geolocation error:', error.code, error.message);
+                  var errorMsg = '';
+                  switch(error.code) {
+                      case error.PERMISSION_DENIED:
+                          errorMsg = 'تم رفض الإذن بتحديد الموقع';
+                          break;
+                      case error.POSITION_UNAVAILABLE:
+                          errorMsg = 'الموقع غير متاح حالياً';
+                          break;
+                      case error.TIMEOUT:
+                          errorMsg = 'انتهت مهلة تحديد الموقع';
+                          break;
+                      default:
+                          errorMsg = 'خطأ في تحديد الموقع';
+                  }
+                  mainMarker.bindPopup('<b>الموقع الافتراضي</b><br><small>' + errorMsg + '</small>').openPopup();
+              },
+              {
+                  enableHighAccuracy: true,
+                  timeout: 10000,
+                  maximumAge: 0
+              }
+          );
+      } else if (!hasExistingPolygon && !navigator.geolocation) {
+          console.warn('Geolocation not supported');
+          mainMarker.bindPopup('<b>الموقع الافتراضي</b><br><small>المتصفح لا يدعم تحديد الموقع</small>').openPopup();
+      }
+
+      // Handle map resize on load
+      map.whenReady(function () {
+          map.invalidateSize();
+      });
+  }
+
+  function addPoint(e) {
+      var latlng = e.latlng;
+      polyPath.push([latlng.lat, latlng.lng]);
+
+      // Add marker at the clicked point
+      var marker = L.marker(latlng, {
+          draggable: true
+      }).addTo(map);
+      markers.push(marker);
+
+      // Update polygon
+      poly.setLatLngs(polyPath);
+      getAllPints();
+
+      // Remove marker on click
+      marker.on('click', function () {
+          var index = markers.indexOf(marker);
+          markers.splice(index, 1);
+          polyPath.splice(index, 1);
+          marker.remove();
+          poly.setLatLngs(polyPath);
+          getAllPints();
+      });
+
+      // Update polygon on marker drag
+      marker.on('dragend', function () {
+          var index = markers.indexOf(marker);
+          polyPath[index] = [marker.getLatLng().lat, marker.getLatLng().lng];
+          poly.setLatLngs(polyPath);
+          getAllPints();
+      });
+  }
+
+  function getAllPints() {
+      var contentString = polyPath.map(function (point) {
+          return "(" + point[0] + "," + point[1] + ")";
+      }).join(",");
+      $('#polypath').val(contentString);
+      polygonCenter();
+  }
+
+  function polygonCenter() {
+      if (polyPath.length === 0) return;
+
+      var lats = polyPath.map(p => p[0]);
+      var lngs = polyPath.map(p => p[1]);
+      var lowx = Math.min(...lats);
+      var highx = Math.max(...lats);
+      var lowy = Math.min(...lngs);
+      var highy = Math.max(...lngs);
+      var center_x = lowx + ((highx - lowx) / 2);
+      var center_y = lowy + ((highy - lowy) / 2);
+      $('#center_x').val(center_x);
+      $('#center_y').val(center_y);
+  }
+
+  function createEditablePolygon(pointsArray) {
+      pointsArray.forEach(function (point) {
+          var latlng = L.latLng(point[0], point[1]);
+          polyPath.push([latlng.lat, latlng.lng]);
+
+          var marker = L.marker(latlng, {
+              draggable: true
+          }).addTo(map);
+          markers.push(marker);
+
+          marker.on('click', function () {
+              var index = markers.indexOf(marker);
+              markers.splice(index, 1);
+              polyPath.splice(index, 1);
+              marker.remove();
+              poly.setLatLngs(polyPath);
+              getAllPints();
+          });
+
+          marker.on('dragend', function () {
+              var index = markers.indexOf(marker);
+              polyPath[index] = [marker.getLatLng().lat, marker.getLatLng().lng];
+              poly.setLatLngs(polyPath);
+              getAllPints();
+          });
+      });
+      poly.setLatLngs(polyPath);
+      getAllPints();
+  }
+
+  function changepolycolor() {
+      var borderColor = "#" + document.getElementById('ctl00_ContentPlaceHolder1_borderColor').value;
+      var fillColor = "#" + document.getElementById('ctl00_ContentPlaceHolder1_bgColor').value;
+      poly.setStyle({
+          color: borderColor,
+          fillColor: fillColor
+      });
+  }
+
+  function drowAllPolygon() {
+      var points = [
+          [21.972737857510534, 38.9757157075195],
+          [21.97122552321004, 39.039745401123014],
+          [21.96987236834253, 39.12497527478024]
+      ];
+      var polygon = L.polygon(points, {
+          color: '#FF0000',
+          weight: 3,
+          opacity: 1.0,
+          fillColor: '#9669FE'
+      }).addTo(map);
+
+      polygon.bindPopup('d7 Briman<br><input type="button" value="kocation" style="background:#ff0000;font:16px bold;color:#ffffff" onclick="if(confirm(\'are you sure to delete d7 Briman area\')){window.location.href=\'?deleteid=100\'}">');
+  }
+
+  function fullscreen() {
+      $('#FullScreenMap').blur();
+      window.scrollTo(0, 0);
+      $('body').css('overflow', 'hidden');
+
+      // Add fullscreen classes
+      $("#FullScreenMap").addClass('full-screen-btn red');
+      $("#FullScreenMap").val('خروج من ملء الشاشة');
+      $('#map_canvas').addClass('overlay');
+      $('#map_canvas').removeClass('normaloverlay');
+
+      // Small delay to ensure CSS transition completes before resizing map
+      setTimeout(function() {
+          map.invalidateSize();
+          console.log('Map resized for fullscreen mode');
+      }, 150);
+  }
+
+  function exitfullscreen() {
+      $('#FullScreenMap').blur();
+
+      if ($('#map_canvas').hasClass('overlay')) {
+          $('body').css('overflow', '');
+
+          // Remove fullscreen classes
+          $('#map_canvas').removeClass('overlay');
+          $('#map_canvas').addClass('normaloverlay');
+          $("#FullScreenMap").val('ملء الشاشة');
+          $("#FullScreenMap").removeClass('full-screen-btn red');
+
+          // Small delay to ensure CSS transition completes before resizing map
+          setTimeout(function() {
+              map.invalidateSize();
+              console.log('Map resized for normal mode');
+
+              // Scroll to submit button if it exists
+              if ($("#submitbutton").length) {
+                  window.scrollTo(0, $("#submitbutton").offset().top);
+              } else {
+                  window.scrollTo(0, 0);
+              }
+          }, 150);
+      }
+  }
+
+  $(document).keydown(function (e) {
+      var code = e.keyCode ? e.keyCode : e.which;
+      if (code == 27) {
+          exitfullscreen();
+      }
+      if (code == 122) {
+          fullscreen();
+      }
+  });
+
+  $("#FullScreenMap").click(function () {
+      if ($('#map_canvas').hasClass('overlay')) {
+          exitfullscreen();
+      } else {
+          fullscreen();
+      }
+  });
+
+  // Initialize map on window load
+  window.onload = initialize;
+</script>
+
+<style>
+  .overlay {
+    position: fixed !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    z-index: 9998 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .normaloverlay {
+    position: relative;
+    width: 100%;
+    height: 600px;
+  }
+  .full-screen-btn {
+    position: fixed !important;
+    top: 10px !important;
+    right: 10px !important;
+    z-index: 9999 !important;
+    padding: 10px 20px !important;
+    font-size: 16px !important;
+    border: 2px solid white !important;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3) !important;
+  }
+  .red {
+    background-color: #dc3545 !important;
+    color: white !important;
+  }
+</style>
