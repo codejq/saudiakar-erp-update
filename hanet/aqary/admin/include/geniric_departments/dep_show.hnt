@@ -1,0 +1,200 @@
+<?php
+// Set page variables
+$sc_id = "70";
+
+// Extract POST variables early
+extract($_REQUEST);
+
+// Include database connection first
+include_once "../../../connectdb.hnt";
+
+// Get department data
+$sql = "SELECT * FROM departments_name WHERE dep_id = '" . intval($_REQUEST['dep_id']) . "'";
+$dep_data = mysql_fetch_array(mysql_query($sql, $link));
+
+// Set page title from department name
+$sc_title = "قسم " . $dep_data['dep_name'];
+
+// Include authentication and headers
+include_once "../../../nocash.hnt";
+include_once "../../../header.hnt";
+
+// Check if department ID is provided
+if (!isset($_REQUEST['dep_id']) || !$_REQUEST['dep_id']) {
+    echo "<div class='container-fluid py-5'>
+            <div class='alert alert-danger text-center'>
+                <i class='bi bi-exclamation-triangle-fill me-2'></i>
+                <strong>خطأ:</strong> لم استطع تحديد القسم المطلوب
+                <br><br>
+                <a href='../../index.hnt' class='btn btn-primary'>
+                    <i class='bi bi-arrow-right me-2'></i>
+                    العودة للصفحة الرئيسية
+                </a>
+            </div>
+          </div>";
+    exit();
+}
+
+// Clean department name
+$dep_data['dep_name'] = str_replace("\r\n", "", $dep_data['dep_name']);
+$dpName = htmlspecialchars($dep_data['dep_name'], ENT_QUOTES, 'UTF-8');
+$dpId = intval($dep_data['dep_id']);
+$dpImage = htmlspecialchars($dep_data['dep_image'], ENT_QUOTES, 'UTF-8');
+
+// Search options of this department (same query as before)
+$dpQueries = array();
+$sql = "SELECT * FROM department_query
+        WHERE dep_id = '" . intval($_REQUEST['dep_id']) . "'
+        AND qry_isdeleted = ''
+        ORDER BY qry_id";
+$result = mysql_query($sql, $link);
+while ($result && ($row = mysql_fetch_array($result))) {
+    $dpQueries[] = $row;
+}
+
+// Number of records (read only; same table as "all records", no filter)
+$dpCount = null;
+$dpTable = str_replace('`', '', (string)($dep_data['dep_table_name'] ?? ''));
+if ($dpTable !== '') {
+    $countResult = @mysql_query("SELECT COUNT(id) FROM `" . $dpTable . "`", $link);
+    if ($countResult && ($countRow = mysql_fetch_array($countResult))) {
+        $dpCount = intval($countRow[0]);
+    }
+}
+$dpActive = $dep_data['dep_isactive'] == '1';
+?>
+
+<style>
+/* Department landing page (UI refactor): links and queries unchanged. */
+.dp-page { --brand: #1f4e5f; --brand-dark: #163a47; --line: #dfe3e8; --soft: #f4f6f8; --tint: #e3edf0; --muted: #6b7785; }
+.dp-page .dp-head { background: var(--brand); color: #fff; border-radius: 8px; padding: .8rem 1.1rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.dp-page .dp-head h4 { font-size: 1.2rem; font-weight: 700; margin: 0; color: #fff; }
+.dp-page .dp-head .dp-sub { font-size: .85rem; opacity: .85; }
+.dp-page .dp-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+.dp-page .dp-card { background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+.dp-page .dp-stat { display: flex; align-items: center; gap: .8rem; padding: .85rem 1rem; height: 100%; }
+.dp-page .dp-stat .ic { width: 42px; height: 42px; border-radius: 10px; background: var(--tint); color: var(--brand); display: flex; align-items: center; justify-content: center; font-size: 1.25rem; flex: 0 0 auto; }
+.dp-page .dp-stat .v { font-size: 1.35rem; font-weight: 800; color: #1f2d3a; line-height: 1.1; direction: ltr; text-align: right; }
+.dp-page .dp-stat .l { font-size: .8rem; color: var(--muted); }
+.dp-page .dp-main { display: flex; align-items: center; gap: 1rem; padding: 1.1rem 1.2rem; height: 100%; text-decoration: none; color: inherit; transition: border-color .15s, box-shadow .15s; }
+.dp-page .dp-main:hover, .dp-page .dp-main:focus-visible { border-color: var(--brand); box-shadow: 0 4px 16px rgba(31,78,95,.14); color: inherit; outline: none; }
+.dp-page .dp-main img { width: 64px; height: 64px; object-fit: contain; flex: 0 0 auto; }
+.dp-page .dp-main h5 { font-size: 1.05rem; font-weight: 800; margin: 0 0 .2rem; color: #1f2d3a; }
+.dp-page .dp-main p { font-size: .84rem; color: var(--muted); margin: 0; }
+.dp-page .dp-main .dp-go { margin-inline-start: auto; white-space: nowrap; font-weight: 700; }
+.dp-page .dp-main.add .dp-go { background: var(--brand); border-color: var(--brand); color: #fff; }
+.dp-page .dp-main.add:hover .dp-go { background: var(--brand-dark); border-color: var(--brand-dark); }
+.dp-page .dp-main.all .dp-go { background: #fff; border-color: var(--brand); color: var(--brand); }
+.dp-page .dp-main.all:hover .dp-go { background: var(--brand); color: #fff; }
+.dp-page .dp-sec { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .7rem 1rem; border-bottom: 1px solid var(--line); background: var(--soft); border-radius: 8px 8px 0 0; }
+.dp-page .dp-sec h6 { margin: 0; font-weight: 700; color: #1f2d3a; }
+.dp-page .dp-sec h6 i { color: var(--brand); }
+.dp-page .dp-sec .dp-search { max-width: 260px; }
+.dp-page .dp-qgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: .6rem; padding: 1rem; }
+.dp-page .dp-q { display: flex; align-items: center; gap: .7rem; border: 1px solid var(--line); border-radius: 8px; padding: .6rem .75rem; text-decoration: none; color: #1f2d3a; background: #fff; transition: border-color .15s, background .15s; }
+.dp-page .dp-q:hover, .dp-page .dp-q:focus-visible { border-color: var(--brand); background: #f7fafb; color: #1f2d3a; outline: none; }
+.dp-page .dp-q img { width: 36px; height: 36px; object-fit: contain; flex: 0 0 auto; }
+.dp-page .dp-q span { font-weight: 600; font-size: .9rem; flex: 1 1 auto; }
+.dp-page .dp-q i { color: var(--muted); }
+.dp-page .dp-q:hover i { color: var(--brand); }
+.dp-page .dp-empty { padding: 1.5rem; text-align: center; color: var(--muted); font-size: .9rem; }
+.dp-page .dp-info { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; padding: .7rem 1rem; font-size: .84rem; color: var(--muted); }
+.dp-page .dp-info b { color: #1f2d3a; font-weight: 600; }
+</style>
+
+<div class="container-fluid py-3 dp-page">
+    <div class="dp-head">
+        <div>
+            <h4><i class="bi bi-folder-fill me-2"></i><?= $dpName ?></h4>
+            <div class="dp-sub">إضافة السجلات وعرضها والبحث فيها</div>
+        </div>
+        <div class="dp-actions">
+            <a href="dep_add_edit.hnt?dep_id=<?= $dpId ?>" class="btn btn-light btn-sm"><i class="bi bi-plus-lg me-1"></i>إضافة جديد</a>
+            <a href="dep_showwall.hnt?dep_id=<?= $dpId ?>" class="btn btn-outline-light btn-sm"><i class="bi bi-list-ul me-1"></i>عرض الكل</a>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-6 col-lg-3">
+            <div class="dp-card dp-stat"><span class="ic"><i class="bi bi-collection"></i></span>
+                <div><div class="v"><?= $dpCount === null ? '—' : number_format($dpCount) ?></div><div class="l">عدد السجلات</div></div></div>
+        </div>
+        <div class="col-6 col-lg-3">
+            <div class="dp-card dp-stat"><span class="ic"><i class="bi bi-search"></i></span>
+                <div><div class="v"><?= count($dpQueries) ?></div><div class="l">طرق البحث</div></div></div>
+        </div>
+        <div class="col-6 col-lg-3">
+            <div class="dp-card dp-stat"><span class="ic"><i class="bi <?= $dpActive ? 'bi-check-circle' : 'bi-pause-circle' ?>"></i></span>
+                <div><div class="v" style="direction:rtl"><?= $dpActive ? '<span class="text-success">نشط</span>' : '<span class="text-secondary">غير نشط</span>' ?></div><div class="l">حالة القسم</div></div></div>
+        </div>
+        <div class="col-6 col-lg-3">
+            <div class="dp-card dp-stat"><span class="ic"><i class="bi bi-hash"></i></span>
+                <div><div class="v"><?= $dpId ?></div><div class="l">رقم القسم</div></div></div>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-md-6">
+            <a href="dep_add_edit.hnt?dep_id=<?= $dpId ?>" class="dp-card dp-main add">
+                <img src="/aqary/admin/<?= $dpImage ?>" alt="">
+                <div><h5>إضافة <?= $dpName ?></h5><p>تسجيل سجل جديد في هذا القسم</p></div>
+                <span class="btn btn-sm dp-go"><i class="bi bi-plus-lg me-1"></i>إضافة</span>
+            </a>
+        </div>
+        <div class="col-md-6">
+            <a href="dep_showwall.hnt?dep_id=<?= $dpId ?>" class="dp-card dp-main all">
+                <img src="/aqary/admin/<?= $dpImage ?>" alt="">
+                <div><h5>جميع <?= $dpName ?></h5><p><?= $dpCount === null ? 'عرض كل السجلات وتعديلها' : 'عرض ' . number_format($dpCount) . ' سجل وتعديلها' ?></p></div>
+                <span class="btn btn-sm dp-go">عرض الكل<i class="bi bi-arrow-left ms-1"></i></span>
+            </a>
+        </div>
+    </div>
+
+    <div class="dp-card mb-3">
+        <div class="dp-sec">
+            <h6><i class="bi bi-search me-1"></i>البحث في <?= $dpName ?></h6>
+            <?php if (count($dpQueries) > 6) { ?>
+            <input type="search" class="form-control form-control-sm dp-search" id="dpQSearch" placeholder="ابحث عن طريقة بحث...">
+            <?php } ?>
+        </div>
+        <?php if ($dpQueries) { ?>
+        <div class="dp-qgrid" id="dpQGrid">
+            <?php foreach ($dpQueries as $row) { ?>
+            <a href="dep_search.hnt?qry_id=<?= intval($row['qry_id']) ?>&dep_id=<?= intval($row['dep_id']) ?>" class="dp-q">
+                <img src="/aqary/admin/<?= htmlspecialchars($row['qry_image'], ENT_QUOTES, 'UTF-8') ?>" alt="">
+                <span><?= htmlspecialchars($row['qry_name'], ENT_QUOTES, 'UTF-8') ?></span>
+                <i class="bi bi-chevron-left"></i>
+            </a>
+            <?php } ?>
+        </div>
+        <?php } else { ?>
+        <div class="dp-empty"><i class="bi bi-info-circle me-1"></i>لا توجد خيارات بحث إضافية لهذا القسم</div>
+        <?php } ?>
+    </div>
+
+    <div class="dp-card dp-info">
+        <span><i class="bi bi-tag me-1"></i>اسم القسم: <b><?= $dpName ?></b></span>
+        <?php if ($dep_data['dep_en_name']) { ?>
+        <span><i class="bi bi-translate me-1"></i>English Name: <b><?= htmlspecialchars($dep_data['dep_en_name'], ENT_QUOTES, 'UTF-8') ?></b></span>
+        <?php } ?>
+        <span><i class="bi bi-hash me-1"></i>رقم القسم: <b><?= $dpId ?></b></span>
+    </div>
+</div>
+
+<script>
+(function () {
+    var box = document.getElementById('dpQSearch');
+    if (!box) return;
+    box.addEventListener('input', function () {
+        var q = box.value.trim().toLowerCase();
+        document.querySelectorAll('#dpQGrid .dp-q').forEach(function (a) {
+            a.style.display = !q || a.textContent.toLowerCase().indexOf(q) !== -1 ? '' : 'none';
+        });
+    });
+})();
+</script>
+
+<?php
+// Include footer
+require('../../../foter.hnt');
+?>
