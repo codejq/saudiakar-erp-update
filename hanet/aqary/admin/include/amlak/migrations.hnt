@@ -10,6 +10,7 @@ final class AmlakMigrations
     private $failed = false;
     private $lockName = null;
     private $loadingId = null;
+    private $lastSql = '';
     private const MARKER = 'amlak_migration_version';
 
     private function __construct($link)
@@ -24,7 +25,9 @@ final class AmlakMigrations
             return $runner->execute($force);
         } catch (Throwable $error) {
             error_log('Amlak migration: ' . $error->getMessage());
-            echo '<div class="alert alert-danger" dir="rtl">تعذر إكمال تحديث النظام. راجع سجل الخادم وأعد المحاولة من إدارة الأملاك أو صفحة إصلاح الجداول.</div>';
+            $runner->recordError($error);
+            echo '<div class="alert alert-danger" dir="rtl">تعذر إكمال تحديث النظام. راجع سجل الخادم وأعد المحاولة من إدارة الأملاك أو صفحة إصلاح الجداول.'
+                . ' <a href="/aqary/admin/include/amlak/migration_error.hnt" target="_blank" rel="noopener">عرض تفاصيل الخطأ التقني</a></div>';
             return false;
         } finally {
             if ($runner->lockName !== null) {
@@ -36,6 +39,40 @@ final class AmlakMigrations
                 }
             }
             $runner->hideLoading();
+        }
+    }
+
+    /** File holding the last failed update of one company database; storage/protected is not web-readable. */
+    public static function errorFile(string $database): string
+    {
+        $safe = preg_replace('/[^A-Za-z0-9_\-]/', '_', $database);
+        return dirname(__DIR__, 3) . '/storage/protected/amlak-migration-errors/' . ($safe !== '' ? $safe : 'unknown') . '.json';
+    }
+
+    /** Save the technical details so migration_error.hnt can show them. Never throws. */
+    private function recordError(Throwable $error): void
+    {
+        try {
+            $database = '';
+            $result = @mysql_query('SELECT DATABASE() AS db', $this->link);
+            if ($result && ($row = mysql_fetch_assoc($result))) $database = (string)$row['db'];
+            $file = self::errorFile($database);
+            if (!is_dir(dirname($file))) @mkdir(dirname($file), 0775, true);
+            $details = [
+                'time' => date('Y-m-d H:i:s'),
+                'database' => $database,
+                'type' => get_class($error),
+                'message' => $error->getMessage(),
+                'sql' => $this->lastSql,
+                'file' => $error->getFile(),
+                'line' => $error->getLine(),
+                'trace' => $error->getTraceAsString(),
+                'page' => $_SERVER['REQUEST_URI'] ?? (PHP_SAPI === 'cli' ? 'cli' : ''),
+                'user' => (string)($_SESSION['useridv'] ?? ''),
+            ];
+            @file_put_contents($file, json_encode($details, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE), LOCK_EX);
+        } catch (Throwable $ignored) {
+            error_log('Amlak migration error record: ' . $ignored->getMessage());
         }
     }
 
@@ -102,6 +139,7 @@ HTML;
     private function query(string $sql, $unusedLink = null)
     {
         if ($this->failed) throw new RuntimeException('An earlier migration step failed');
+        $this->lastSql = $sql;
         try {
             $result = mysql_query($sql, $this->link);
             if ($result === false) throw new RuntimeException(mysql_error($this->link));
@@ -164,6 +202,7 @@ HTML;
     private function prepare(string $sql)
     {
         if ($this->failed) throw new RuntimeException('An earlier migration step failed');
+        $this->lastSql = $sql;
         try {
             $stmt = $this->link->prepare($sql);
             if (!$stmt) throw new RuntimeException($this->link->error);
