@@ -1286,7 +1286,7 @@ function migrateUpfiles($old_db, $new_db) {
             $values = [];
             foreach ($columns as $col) {
                 $v = $row[$col];
-                if (needsEncodingConversion($table, $col)) $v = convertEncoding($v);
+                if (needsEncodingConversion($table, $col)) $v = convertEncodingForMigration($v);
                 $values[] = $v === null ? 'NULL' : "'" . $new_db->real_escape_string((string)$v) . "'";
             }
             if (!$dry && !$new_db->query("INSERT INTO `$table` ($colList) VALUES (" . implode(', ', $values) . ")")) {

@@ -273,6 +273,47 @@ function convertEncoding($value) {
 }
 
 /**
+ * Migration-only conversion of old-database text to UTF-8.
+ *
+ * The old database stores Windows-1256 text in latin1 columns, read as raw bytes.
+ * This converts those bytes with a fixed byte table, so it does not depend on
+ * iconv or mbstring knowing "windows-1256" (PHP 8 mb_convert_encoding throws a
+ * ValueError for it). convertEncoding() above is left unchanged.
+ *
+ * @param mixed $value Value read from the old database
+ * @return mixed UTF-8 string, or the value unchanged if it is not a string
+ */
+function convertEncodingForMigration($value) {
+    static $map = null;
+
+    if ($value === null || $value === '' || !is_string($value)) {
+        return $value;
+    }
+
+    // Plain ASCII needs no conversion
+    if (!preg_match('/[\x80-\xFF]/', $value)) {
+        return $value;
+    }
+
+    if ($map === null) {
+        $high = [0x80=>"\xE2\x82\xAC",0x81=>"\xD9\xBE",0x82=>"\xE2\x80\x9A",0x83=>"\xC6\x92",0x84=>"\xE2\x80\x9E",0x85=>"\xE2\x80\xA6",0x86=>"\xE2\x80\xA0",0x87=>"\xE2\x80\xA1",0x88=>"\xCB\x86",0x89=>"\xE2\x80\xB0",0x8A=>"\xD9\xB9",0x8B=>"\xE2\x80\xB9",0x8C=>"\xC5\x92",0x8D=>"\xDA\x86",0x8E=>"\xDA\x98",0x8F=>"\xDA\x88",
+                 0x90=>"\xDA\xAF",0x91=>"\xE2\x80\x98",0x92=>"\xE2\x80\x99",0x93=>"\xE2\x80\x9C",0x94=>"\xE2\x80\x9D",0x95=>"\xE2\x80\xA2",0x96=>"\xE2\x80\x93",0x97=>"\xE2\x80\x94",0x98=>"\xDA\xA9",0x99=>"\xE2\x84\xA2",0x9A=>"\xDA\x91",0x9B=>"\xE2\x80\xBA",0x9C=>"\xC5\x93",0x9D=>"\xE2\x80\x8C",0x9E=>"\xE2\x80\x8D",0x9F=>"\xDA\xBA",
+                 0xA0=>"\xC2\xA0",0xA1=>"\xD8\x8C",0xA2=>"\xC2\xA2",0xA3=>"\xC2\xA3",0xA4=>"\xC2\xA4",0xA5=>"\xC2\xA5",0xA6=>"\xC2\xA6",0xA7=>"\xC2\xA7",0xA8=>"\xC2\xA8",0xA9=>"\xC2\xA9",0xAA=>"\xDA\xBE",0xAB=>"\xC2\xAB",0xAC=>"\xC2\xAC",0xAD=>"\xC2\xAD",0xAE=>"\xC2\xAE",0xAF=>"\xC2\xAF",
+                 0xB0=>"\xC2\xB0",0xB1=>"\xC2\xB1",0xB2=>"\xC2\xB2",0xB3=>"\xC2\xB3",0xB4=>"\xC2\xB4",0xB5=>"\xC2\xB5",0xB6=>"\xC2\xB6",0xB7=>"\xC2\xB7",0xB8=>"\xC2\xB8",0xB9=>"\xC2\xB9",0xBA=>"\xD8\x9B",0xBB=>"\xC2\xBB",0xBC=>"\xC2\xBC",0xBD=>"\xC2\xBD",0xBE=>"\xC2\xBE",0xBF=>"\xD8\x9F",
+                 0xC0=>"\xDB\x81",0xC1=>"\xD8\xA1",0xC2=>"\xD8\xA2",0xC3=>"\xD8\xA3",0xC4=>"\xD8\xA4",0xC5=>"\xD8\xA5",0xC6=>"\xD8\xA6",0xC7=>"\xD8\xA7",0xC8=>"\xD8\xA8",0xC9=>"\xD8\xA9",0xCA=>"\xD8\xAA",0xCB=>"\xD8\xAB",0xCC=>"\xD8\xAC",0xCD=>"\xD8\xAD",0xCE=>"\xD8\xAE",0xCF=>"\xD8\xAF",
+                 0xD0=>"\xD8\xB0",0xD1=>"\xD8\xB1",0xD2=>"\xD8\xB2",0xD3=>"\xD8\xB3",0xD4=>"\xD8\xB4",0xD5=>"\xD8\xB5",0xD6=>"\xD8\xB6",0xD7=>"\xC3\x97",0xD8=>"\xD8\xB7",0xD9=>"\xD8\xB8",0xDA=>"\xD8\xB9",0xDB=>"\xD8\xBA",0xDC=>"\xD9\x80",0xDD=>"\xD9\x81",0xDE=>"\xD9\x82",0xDF=>"\xD9\x83",
+                 0xE0=>"\xC3\xA0",0xE1=>"\xD9\x84",0xE2=>"\xC3\xA2",0xE3=>"\xD9\x85",0xE4=>"\xD9\x86",0xE5=>"\xD9\x87",0xE6=>"\xD9\x88",0xE7=>"\xC3\xA7",0xE8=>"\xC3\xA8",0xE9=>"\xC3\xA9",0xEA=>"\xC3\xAA",0xEB=>"\xC3\xAB",0xEC=>"\xD9\x89",0xED=>"\xD9\x8A",0xEE=>"\xC3\xAE",0xEF=>"\xC3\xAF",
+                 0xF0=>"\xD9\x8B",0xF1=>"\xD9\x8C",0xF2=>"\xD9\x8D",0xF3=>"\xD9\x8E",0xF4=>"\xC3\xB4",0xF5=>"\xD9\x8F",0xF6=>"\xD9\x90",0xF7=>"\xC3\xB7",0xF8=>"\xD9\x91",0xF9=>"\xC3\xB9",0xFA=>"\xD9\x92",0xFB=>"\xC3\xBB",0xFC=>"\xC3\xBC",0xFD=>"\xE2\x80\x8E",0xFE=>"\xE2\x80\x8F",0xFF=>"\xDB\x92"];
+        $map = [];
+        foreach ($high as $byte => $utf8) {
+            $map[chr($byte)] = $utf8;
+        }
+    }
+
+    return strtr($value, $map);
+}
+
+/**
  * Determine if a column needs encoding conversion
  *
  * @param string $table_name Table name
@@ -428,7 +469,7 @@ function buildInsertQuery($table_name, $columns, $row, $pk_columns, $db) {
 
         // Convert encoding if needed
         if (needsEncodingConversion($table_name, $column)) {
-            $value = convertEncoding($value);
+            $value = convertEncodingForMigration($value);
         }
 
         // Escape and format value
