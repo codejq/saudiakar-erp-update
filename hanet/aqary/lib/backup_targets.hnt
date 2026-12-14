@@ -1,0 +1,830 @@
+<?php
+/**
+ * Extra copy locations for the daily database backup.
+ *
+ * mysqldump.bat writes c:\aqary-backup\sqldump\DD-MM-YYYY.sql.zip. After it
+ * runs (schedual.hnt, or "create backup" in admin/copydatabase.hnt) the newest
+ * zip is copied to every enabled location:
+ *   - folder : a local folder, USB drive, network share, or a folder synced by
+ *              the Dropbox / OneDrive / Google Drive desktop app.
+ *   - rclone : uploaded straight to Dropbox / OneDrive / Google Drive with
+ *              tools/rclone/rclone.exe (linked with a token from rclone authorize).
+ *
+ * Settings, the rclone config (tokens) and the last results are kept in
+ * storage/protected/backup-targets, which the web server never serves.
+ */
+
+class BackupTargets
+{
+    const RCLONE_REPO = 'rclone/rclone';
+    const BACKUP_DIR = 'c:/aqary-backup/sqldump';
+    const BACKUP_PATTERN = '/^\d{2}-\d{2}-\d{4}\.sql(\.zip)?$/';
+    const COPY_TIMEOUT = 1800;   // seconds for one upload
+    const SHORT_TIMEOUT = 120;   // seconds for test / config commands
+
+    public static $providers = array(
+        'dropbox' => 'Dropbox',
+        'onedrive' => 'OneDrive',
+        'gdrive' => 'Google Drive',
+    );
+
+    private static $rcloneTypes = array(
+        'dropbox' => 'dropbox',
+        'onedrive' => 'onedrive',
+        'gdrive' => 'drive',
+    );
+
+    private static $authorizeNames = array(
+        'dropbox' => 'dropbox',
+        'onedrive' => 'onedrive',
+        'gdrive' => 'drive',
+    );
+
+    // ------------------------------------------------------------------ paths
+
+    public static function appRoot()
+    {
+        return dirname(__DIR__);
+    }
+
+    public static function dataDir()
+    {
+        $dir = self::appRoot() . '/storage/protected/backup-targets';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        return $dir;
+    }
+
+    public static function rclonePath()
+    {
+        return self::appRoot() . '/tools/rclone/rclone.exe';
+    }
+
+    private static function rcloneConfig()
+    {
+        return self::dataDir() . '/rclone.conf';
+    }
+
+    public static function authorizeCommand($provider)
+    {
+        $name = isset(self::$authorizeNames[$provider]) ? self::$authorizeNames[$provider] : $provider;
+        return 'rclone authorize "' . $name . '"';
+    }
+
+    // --------------------------------------------------------------- settings
+
+    public static function all()
+    {
+        $file = self::dataDir() . '/targets.json';
+        $data = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
+        return is_array($data) ? $data : array();
+    }
+
+    private static function saveAll(array $targets)
+    {
+        $file = self::dataDir() . '/targets.json';
+        $tmp = $file . '.tmp';
+        file_put_contents($tmp, json_encode(array_values($targets), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT), LOCK_EX);
+        @rename($tmp, $file) || (@copy($tmp, $file) && @unlink($tmp));
+    }
+
+    public static function find($id)
+    {
+        foreach (self::all() as $target) {
+            if ($target['id'] === $id) {
+                return $target;
+            }
+        }
+        return null;
+    }
+
+    public static function statuses()
+    {
+        $file = self::dataDir() . '/status.json';
+        $data = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
+        return is_array($data) ? $data : array();
+    }
+
+    private static function setStatus($id, $ok, $message, $fileName = '')
+    {
+        $all = self::statuses();
+        $all[$id] = array(
+            'time' => date('Y-m-d H:i:s'),
+            'ok' => (bool)$ok,
+            'message' => $message,
+            'file' => $fileName,
+        );
+        file_put_contents(self::dataDir() . '/status.json', json_encode($all, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+        self::log(($ok ? 'OK   ' : 'FAIL ') . $id . ' ' . $fileName . ' ' . $message);
+    }
+
+    private static function log($line)
+    {
+        $file = self::dataDir() . '/copy.log';
+        if (is_file($file) && filesize($file) > 1048576) {
+            @rename($file, $file . '.1');
+        }
+        @file_put_contents($file, date('Y-m-d H:i:s') . ' ' . $line . "\r\n", FILE_APPEND | LOCK_EX);
+    }
+
+    private static function newId()
+    {
+        return 't' . bin2hex(random_bytes(4));
+    }
+
+    private static function cleanName($name)
+    {
+        $name = trim(preg_replace('/\s+/u', ' ', (string)$name));
+        if ($name === '') {
+            throw new Exception('يرجى إدخال اسم للموقع');
+        }
+        return mb_substr($name, 0, 80);
+    }
+
+    private static function cleanKeepDays($days)
+    {
+        $days = intval($days);
+        return ($days < 0 || $days > 3650) ? 0 : $days;
+    }
+
+    /**
+     * Folder targets: an absolute local path or a network share, never inside
+     * the web root (a copy there could be downloaded).
+     */
+    private static function cleanFolder($path)
+    {
+        $path = trim(str_replace('/', '\\', (string)$path));
+        $path = rtrim($path, '\\');
+        if (!preg_match('/^([A-Za-z]:|\\\\\\\\[^\\\\]+\\\\[^\\\\]+)/', $path) || strpos($path, '..') !== false) {
+            throw new Exception('أدخل مساراً كاملاً مثل E:\\backup أو \\\\server\\share\\backup');
+        }
+        if (preg_match('/^[A-Za-z]:$/', $path)) {
+            $path .= '\\';
+        }
+        $roots = array(self::appRoot());
+        if (!empty($_SERVER['DOCUMENT_ROOT'])) {
+            $roots[] = $_SERVER['DOCUMENT_ROOT'];
+        }
+        $check = strtolower(rtrim(str_replace('/', '\\', $path), '\\')) . '\\';
+        foreach ($roots as $root) {
+            $real = realpath($root);
+            $root = strtolower(rtrim(str_replace('/', '\\', $real !== false ? $real : $root), '\\')) . '\\';
+            if ($root !== '\\' && strpos($check, $root) === 0) {
+                throw new Exception('لا يمكن الحفظ داخل مجلد البرنامج لأنه متاح من المتصفح');
+            }
+        }
+        return $path;
+    }
+
+    /** Cloud folder: relative, simple characters, default aqary-backup. */
+    private static function cleanCloudFolder($path)
+    {
+        $path = trim(str_replace('\\', '/', (string)$path), "/ \t");
+        if ($path === '') {
+            return 'aqary-backup';
+        }
+        if (strpos($path, '..') !== false || !preg_match('/^[\p{L}\p{N} _.\-\/]+$/u', $path)) {
+            throw new Exception('اسم المجلد في السحابة يحتوي على رموز غير مسموحة');
+        }
+        return $path;
+    }
+
+    public static function addFolder($name, $provider, $path, $keepDays)
+    {
+        $target = array(
+            'id' => self::newId(),
+            'name' => self::cleanName($name),
+            'method' => 'folder',
+            'provider' => isset(self::$providers[$provider]) ? $provider : 'folder',
+            'path' => self::cleanFolder($path),
+            'keep_days' => self::cleanKeepDays($keepDays),
+            'enabled' => true,
+            'created' => date('Y-m-d H:i:s'),
+        );
+        $targets = self::all();
+        $targets[] = $target;
+        self::saveAll($targets);
+        return $target;
+    }
+
+    public static function addCloud($name, $provider, $tokenText, $path, $keepDays)
+    {
+        if (!isset(self::$rcloneTypes[$provider])) {
+            throw new Exception('خدمة سحابية غير معروفة');
+        }
+        if (!self::rcloneInstalled()) {
+            self::installRclone();
+        }
+        $token = self::parseToken($tokenText);
+        $target = array(
+            'id' => self::newId(),
+            'name' => self::cleanName($name),
+            'method' => 'rclone',
+            'provider' => $provider,
+            'path' => self::cleanCloudFolder($path),
+            'keep_days' => self::cleanKeepDays($keepDays),
+            'enabled' => true,
+            'created' => date('Y-m-d H:i:s'),
+        );
+        $target['remote'] = $target['id'];
+
+        $args = array('config', 'create', $target['remote'], self::$rcloneTypes[$provider], 'token', json_encode($token, JSON_UNESCAPED_SLASHES));
+        if ($provider === 'onedrive') {
+            $drive = self::oneDriveInfo($token);
+            array_push($args, 'drive_id', $drive['id'], 'drive_type', $drive['type']);
+        } elseif ($provider === 'gdrive') {
+            array_push($args, 'scope', 'drive');
+        }
+        $args[] = '--non-interactive';
+        $result = self::rclone($args, self::SHORT_TIMEOUT);
+        if (!$result['ok']) {
+            throw new Exception('تعذر حفظ الربط: ' . self::shortError($result['output']));
+        }
+
+        $targets = self::all();
+        $targets[] = $target;
+        self::saveAll($targets);
+
+        $test = self::test($target['id']);
+        if (!$test['ok']) {
+            $test['message'] = 'تمت الإضافة لكن الاختبار فشل: ' . $test['message'];
+        }
+        return array('target' => $target, 'test' => $test);
+    }
+
+    public static function setEnabled($id, $enabled)
+    {
+        $targets = self::all();
+        foreach ($targets as &$target) {
+            if ($target['id'] === $id) {
+                $target['enabled'] = (bool)$enabled;
+            }
+        }
+        unset($target);
+        self::saveAll($targets);
+    }
+
+    public static function delete($id)
+    {
+        $targets = self::all();
+        $kept = array();
+        foreach ($targets as $target) {
+            if ($target['id'] === $id) {
+                if ($target['method'] === 'rclone' && self::rcloneInstalled()) {
+                    self::rclone(array('config', 'delete', $target['remote']), self::SHORT_TIMEOUT);
+                }
+                continue;
+            }
+            $kept[] = $target;
+        }
+        self::saveAll($kept);
+        $statuses = self::statuses();
+        unset($statuses[$id]);
+        file_put_contents(self::dataDir() . '/status.json', json_encode($statuses, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    }
+
+    // ---------------------------------------------------------------- copying
+
+    /** Newest DD-MM-YYYY.sql.zip in c:\aqary-backup\sqldump, or ''. */
+    public static function latestBackup()
+    {
+        $files = glob(self::BACKUP_DIR . '/*.sql.zip') ?: array();
+        $files = array_filter($files, function ($f) {
+            return preg_match(self::BACKUP_PATTERN, basename($f));
+        });
+        if (!$files) {
+            return '';
+        }
+        usort($files, function ($a, $b) {
+            return filemtime($b) - filemtime($a);
+        });
+        return $files[0];
+    }
+
+    /**
+     * Copy one backup file to every enabled location.
+     * @return array list of ['id','name','ok','message']
+     */
+    public static function copyToAll($file = '')
+    {
+        if ($file === '') {
+            $file = self::latestBackup();
+        }
+        $results = array();
+        if ($file === '' || !is_file($file)) {
+            return $results;
+        }
+        foreach (self::all() as $target) {
+            if (empty($target['enabled'])) {
+                continue;
+            }
+            @set_time_limit(self::COPY_TIMEOUT + 120);
+            try {
+                $message = $target['method'] === 'rclone'
+                    ? self::copyCloud($target, $file)
+                    : self::copyFolder($target, $file);
+                $ok = true;
+            } catch (Exception $e) {
+                $ok = false;
+                $message = $e->getMessage();
+            }
+            self::setStatus($target['id'], $ok, $message, basename($file));
+            $results[] = array('id' => $target['id'], 'name' => $target['name'], 'ok' => $ok, 'message' => $message);
+        }
+        return $results;
+    }
+
+    private static function copyFolder(array $target, $file)
+    {
+        $dir = $target['path'];
+        if (!is_dir($dir) && !@mkdir($dir, 0777, true)) {
+            throw new Exception('المجلد غير موجود ولا يمكن إنشاؤه: ' . $dir);
+        }
+        $dest = rtrim($dir, '\\/') . '\\' . basename($file);
+        $size = filesize($file);
+        if (is_file($dest) && filesize($dest) === $size) {
+            $message = 'موجودة مسبقاً';
+        } else {
+            $tmp = $dest . '.part';
+            if (!@copy($file, $tmp) || filesize($tmp) !== $size) {
+                @unlink($tmp);
+                throw new Exception('فشل النسخ إلى ' . $dir . ' (تحقق من الصلاحيات والمساحة)');
+            }
+            @unlink($dest);
+            if (!@rename($tmp, $dest)) {
+                @unlink($tmp);
+                throw new Exception('فشل حفظ الملف في ' . $dir);
+            }
+            $message = 'تم النسخ';
+        }
+        $removed = self::pruneFolder($dir, (int)$target['keep_days'], basename($file));
+        return $message . ($removed ? ' وحذف ' . $removed . ' نسخة قديمة' : '');
+    }
+
+    private static function pruneFolder($dir, $keepDays, $current)
+    {
+        if ($keepDays <= 0) {
+            return 0;
+        }
+        $removed = 0;
+        $limit = time() - $keepDays * 86400;
+        foreach (glob(rtrim($dir, '\\/') . '/*') ?: array() as $old) {
+            $name = basename($old);
+            if ($name !== $current && is_file($old) && preg_match(self::BACKUP_PATTERN, $name) && filemtime($old) < $limit) {
+                if (@unlink($old)) {
+                    $removed++;
+                }
+            }
+        }
+        return $removed;
+    }
+
+    private static function copyCloud(array $target, $file)
+    {
+        if (!self::rcloneInstalled()) {
+            throw new Exception('أداة rclone غير مثبتة');
+        }
+        $remotePath = $target['remote'] . ':' . $target['path'];
+        $result = self::rclone(array(
+            'copyto', $file, $remotePath . '/' . basename($file),
+            '--retries', '3', '--low-level-retries', '10', '--stats', '0',
+        ), self::COPY_TIMEOUT);
+        if (!$result['ok']) {
+            throw new Exception('فشل الرفع: ' . self::shortError($result['output']));
+        }
+        $message = 'تم الرفع';
+        if ((int)$target['keep_days'] > 0) {
+            $prune = self::rclone(array(
+                'delete', $remotePath,
+                '--min-age', ((int)$target['keep_days']) . 'd',
+                '--include', '??-??-????.sql.zip',
+                '--max-depth', '1',
+            ), self::SHORT_TIMEOUT);
+            if (!$prune['ok']) {
+                $message .= ' (تعذر حذف النسخ القديمة)';
+            }
+        }
+        return $message;
+    }
+
+    /** Check that a location can be written now. */
+    public static function test($id)
+    {
+        $target = self::find($id);
+        if (!$target) {
+            return array('ok' => false, 'message' => 'الموقع غير موجود');
+        }
+        try {
+            if ($target['method'] === 'rclone') {
+                if (!self::rcloneInstalled()) {
+                    throw new Exception('أداة rclone غير مثبتة');
+                }
+                $remotePath = $target['remote'] . ':' . $target['path'];
+                $mk = self::rclone(array('mkdir', $remotePath), self::SHORT_TIMEOUT);
+                $ls = $mk['ok'] ? self::rclone(array('lsf', $remotePath, '--max-depth', '1'), self::SHORT_TIMEOUT) : $mk;
+                if (!$ls['ok']) {
+                    throw new Exception(self::shortError($ls['output']));
+                }
+                $message = 'الاتصال يعمل';
+            } else {
+                $dir = $target['path'];
+                if (!is_dir($dir) && !@mkdir($dir, 0777, true)) {
+                    throw new Exception('المجلد غير موجود ولا يمكن إنشاؤه');
+                }
+                $probe = rtrim($dir, '\\/') . '\\.aqary-write-test';
+                if (@file_put_contents($probe, 'ok') === false) {
+                    throw new Exception('لا توجد صلاحية كتابة في المجلد');
+                }
+                @unlink($probe);
+                $message = 'المجلد جاهز';
+            }
+            self::setStatus($id, true, $message);
+            return array('ok' => true, 'message' => $message);
+        } catch (Exception $e) {
+            self::setStatus($id, false, $e->getMessage());
+            return array('ok' => false, 'message' => $e->getMessage());
+        }
+    }
+
+    // --------------------------------------------- one-click account linking
+    //
+    // The app runs on the machine the user sits at, so rclone authorize can run
+    // here: rclone opens the sign-in page in the browser, listens on
+    // 127.0.0.1:53682 for the answer and prints the token, which pollAuthorize()
+    // reads and saves. Nothing has to be typed or pasted.
+
+    const AUTH_TIMEOUT = 600; // seconds to finish signing in
+
+    private static function authFile($name)
+    {
+        return self::dataDir() . '/' . $name;
+    }
+
+    private static function authState()
+    {
+        $file = self::authFile('auth.json');
+        $data = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
+        return is_array($data) ? $data : null;
+    }
+
+    private static function pidRunning($pid)
+    {
+        $pid = (int)$pid;
+        if ($pid <= 0) {
+            return false;
+        }
+        $result = self::run(array('tasklist', '/FI', 'PID eq ' . $pid, '/NH'), 30);
+        return stripos($result['output'], 'rclone') !== false;
+    }
+
+    public static function cancelAuthorize()
+    {
+        $state = self::authState();
+        if ($state && self::pidRunning($state['pid'])) {
+            self::run(array('taskkill', '/PID', (string)(int)$state['pid'], '/T', '/F'), 30);
+        }
+        foreach (array('auth.json', 'auth-out.txt', 'auth-err.txt') as $name) {
+            @unlink(self::authFile($name));
+        }
+    }
+
+    /**
+     * Start rclone authorize for a new cloud location (installs rclone first if
+     * needed). Returns ['url' => sign-in link] so the page can offer it too.
+     */
+    public static function startAuthorize($provider, $name, $path, $keepDays)
+    {
+        if (!isset(self::$rcloneTypes[$provider])) {
+            throw new Exception('خدمة سحابية غير معروفة');
+        }
+        $pending = array(
+            'provider' => $provider,
+            'name' => self::cleanName($name),
+            'path' => self::cleanCloudFolder($path),
+            'keep_days' => self::cleanKeepDays($keepDays),
+        );
+        if (!self::rcloneInstalled()) {
+            self::installRclone();
+        }
+        self::cancelAuthorize();
+
+        $q = function ($s) {
+            return "'" . str_replace("'", "''", $s) . "'";
+        };
+        $exe = str_replace('/', '\\', self::rclonePath());
+        $conf = str_replace('/', '\\', self::authFile('authorize.conf'));
+        $out = str_replace('/', '\\', self::authFile('auth-out.txt'));
+        $err = str_replace('/', '\\', self::authFile('auth-err.txt'));
+        $arguments = '--config "' . $conf . '" authorize ' . self::$authorizeNames[$provider];
+        $script = '$p = Start-Process -FilePath ' . $q($exe)
+            . ' -ArgumentList ' . $q($arguments)
+            . ' -RedirectStandardOutput ' . $q($out)
+            . ' -RedirectStandardError ' . $q($err)
+            . ' -WindowStyle Hidden -PassThru; $p.Id';
+        $result = self::run(array('powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $script), 60);
+        if (!preg_match('/^\s*(\d+)\s*$/m', $result['output'], $m)) {
+            throw new Exception('تعذر تشغيل rclone: ' . self::shortError($result['output']));
+        }
+        $pending['pid'] = (int)$m[1];
+        $pending['started'] = time();
+        file_put_contents(self::authFile('auth.json'), json_encode($pending, JSON_UNESCAPED_UNICODE), LOCK_EX);
+
+        $url = '';
+        for ($i = 0; $i < 30 && $url === ''; $i++) {
+            usleep(300000);
+            $url = self::authUrl();
+        }
+        if ($url === '') {
+            $error = self::shortError((string)@file_get_contents(self::authFile('auth-err.txt')));
+            self::cancelAuthorize();
+            throw new Exception('تعذر بدء تسجيل الدخول: ' . $error);
+        }
+        return array('url' => $url);
+    }
+
+    private static function authUrl()
+    {
+        $err = (string)@file_get_contents(self::authFile('auth-err.txt'));
+        return preg_match('#http://127\.0\.0\.1:53682/auth\?state=[A-Za-z0-9_\-]+#', $err, $m) ? $m[0] : '';
+    }
+
+    /**
+     * Check the sign-in started by startAuthorize().
+     * state: none | waiting (url) | done (ok, message) | failed (message)
+     */
+    public static function pollAuthorize()
+    {
+        $state = self::authState();
+        if (!$state) {
+            return array('state' => 'none');
+        }
+        $out = (string)@file_get_contents(self::authFile('auth-out.txt'));
+        if (strpos($out, '}') !== false && strpos($out, 'End paste') !== false) {
+            self::cancelAuthorize();
+            try {
+                $added = self::addCloud($state['name'], $state['provider'], $out, $state['path'], $state['keep_days']);
+                return array('state' => 'done', 'ok' => $added['test']['ok'],
+                    'message' => $added['test']['ok'] ? 'تم ربط الحساب واختباره بنجاح' : $added['test']['message']);
+            } catch (Exception $e) {
+                return array('state' => 'failed', 'message' => $e->getMessage());
+            }
+        }
+        if (time() - (int)$state['started'] > self::AUTH_TIMEOUT) {
+            self::cancelAuthorize();
+            return array('state' => 'failed', 'message' => 'انتهت مهلة تسجيل الدخول، حاول مرة أخرى');
+        }
+        if (!self::pidRunning($state['pid'])) {
+            $error = self::shortError((string)@file_get_contents(self::authFile('auth-err.txt')));
+            self::cancelAuthorize();
+            return array('state' => 'failed', 'message' => 'توقف تسجيل الدخول: ' . $error);
+        }
+        return array('state' => 'waiting', 'url' => self::authUrl());
+    }
+
+    // ----------------------------------------------------------------- rclone
+
+    public static function rcloneInstalled()
+    {
+        return is_file(self::rclonePath());
+    }
+
+    public static function rcloneVersion()
+    {
+        if (!self::rcloneInstalled()) {
+            return '';
+        }
+        $result = self::run(array(self::rclonePath(), 'version'), 30);
+        return preg_match('/rclone (v[0-9.]+)/', $result['output'], $m) ? $m[1] : '';
+    }
+
+    private static function rclone(array $args, $timeout)
+    {
+        array_unshift($args, self::rclonePath(), '--config', self::rcloneConfig());
+        return self::run($args, $timeout);
+    }
+
+    /** Run a program (no shell) with a time limit; output goes through a temp file. */
+    private static function run(array $command, $timeout)
+    {
+        $outFile = tempnam(sys_get_temp_dir(), 'bkt');
+        $errFile = tempnam(sys_get_temp_dir(), 'bkt');
+        $spec = array(
+            0 => array('pipe', 'r'),
+            1 => array('file', $outFile, 'w'),
+            2 => array('file', $errFile, 'w'),
+        );
+        $process = @proc_open($command, $spec, $pipes, null, null, array('bypass_shell' => true));
+        if (!is_resource($process)) {
+            @unlink($outFile);
+            @unlink($errFile);
+            return array('ok' => false, 'code' => -1, 'output' => 'تعذر تشغيل الأمر');
+        }
+        fclose($pipes[0]);
+        $started = time();
+        $exitCode = -1;
+        while (true) {
+            $status = proc_get_status($process);
+            if (!$status['running']) {
+                $exitCode = $status['exitcode'];
+                break;
+            }
+            if (time() - $started > $timeout) {
+                proc_terminate($process);
+                $exitCode = -2;
+                break;
+            }
+            usleep(200000);
+        }
+        proc_close($process);
+        $output = trim((string)@file_get_contents($outFile) . "\n" . (string)@file_get_contents($errFile));
+        @unlink($outFile);
+        @unlink($errFile);
+        if ($exitCode === -2) {
+            $output .= "\nانتهت المهلة";
+        }
+        return array('ok' => $exitCode === 0, 'code' => $exitCode, 'output' => $output);
+    }
+
+    private static function shortError($output)
+    {
+        $lines = array_filter(array_map('trim', preg_split('/\r?\n/', (string)$output)));
+        $errors = array_values(array_filter($lines, function ($l) {
+            return stripos($l, 'ERROR') !== false || stripos($l, 'Failed') !== false || stripos($l, 'انتهت') !== false;
+        }));
+        $line = $errors ? end($errors) : ($lines ? end($lines) : 'خطأ غير معروف');
+        return mb_substr($line, 0, 300);
+    }
+
+    /** Accept the whole rclone authorize output or just the token JSON. */
+    private static function parseToken($text)
+    {
+        $text = (string)$text;
+        $start = strpos($text, '{');
+        $end = strrpos($text, '}');
+        $token = ($start !== false && $end > $start) ? json_decode(substr($text, $start, $end - $start + 1), true) : null;
+        if (!is_array($token) || (empty($token['access_token']) && empty($token['refresh_token']))) {
+            throw new Exception('رمز الربط غير صحيح. الصق الناتج الكامل لأمر rclone authorize');
+        }
+        return $token;
+    }
+
+    /** OneDrive needs the drive id and type; read them with the new token. */
+    private static function oneDriveInfo(array $token)
+    {
+        if (empty($token['access_token'])) {
+            throw new Exception('رمز OneDrive لا يحتوي على access_token');
+        }
+        $response = self::httpGet('https://graph.microsoft.com/v1.0/me/drive', array('Authorization: Bearer ' . $token['access_token']));
+        $data = json_decode($response, true);
+        if (!is_array($data) || empty($data['id'])) {
+            throw new Exception('تعذر قراءة بيانات OneDrive. أعد تنفيذ rclone authorize والصق الناتج خلال ساعة');
+        }
+        return array('id' => $data['id'], 'type' => !empty($data['driveType']) ? $data['driveType'] : 'personal');
+    }
+
+    /**
+     * HTTPS GET. Uses the Windows certificate store when curl supports it; if
+     * the server still has no usable CA list, retries without the check (same
+     * choice as the WhatsApp updater).
+     */
+    private static function httpGet($url, array $headers = array(), $toFile = null)
+    {
+        $attempts = array(true, false);
+        $lastError = '';
+        foreach ($attempts as $verify) {
+            $out = null;
+            if ($toFile !== null) {
+                $out = @fopen($toFile, 'wb');
+                if (!$out) {
+                    throw new Exception('تعذر إنشاء ملف التنزيل');
+                }
+            }
+            $ch = curl_init($url);
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+            curl_setopt($ch, CURLOPT_MAXREDIRS, 5);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 20);
+            curl_setopt($ch, CURLOPT_TIMEOUT, $toFile !== null ? 900 : 60);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, array_merge(array('User-Agent: aqary-backup'), $headers));
+            if (defined('CURLOPT_PROTOCOLS_STR')) {
+                curl_setopt($ch, CURLOPT_PROTOCOLS_STR, 'https');
+                curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS_STR, 'https');
+            } else {
+                curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+                curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+            }
+            if ($verify) {
+                if (defined('CURLSSLOPT_NATIVE_CA')) {
+                    curl_setopt($ch, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+                }
+            } else {
+                curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+                curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);
+            }
+            if ($out) {
+                curl_setopt($ch, CURLOPT_FILE, $out);
+            } else {
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            }
+            $body = curl_exec($ch);
+            $errno = curl_errno($ch);
+            $lastError = curl_error($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            if ($out) {
+                fclose($out);
+            }
+            if ($verify && in_array($errno, array(35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83), true)) {
+                continue; // certificate problem: retry without the check
+            }
+            if ($body === false || $code !== 200) {
+                throw new Exception('تعذر الاتصال' . ($lastError !== '' ? ': ' . $lastError : ' (HTTP ' . $code . ')'));
+            }
+            return $toFile !== null ? '' : (string)$body;
+        }
+        throw new Exception('تعذر الاتصال: ' . $lastError);
+    }
+
+    /** Download the latest rclone for Windows, check SHA-256, install tools/rclone/rclone.exe. */
+    public static function installRclone()
+    {
+        @set_time_limit(1200);
+        $release = json_decode(self::httpGet('https://api.github.com/repos/' . self::RCLONE_REPO . '/releases/latest', array('Accept: application/vnd.github+json')), true);
+        if (!is_array($release) || empty($release['assets'])) {
+            throw new Exception('تعذر قراءة آخر إصدار من rclone');
+        }
+        $zipAsset = null;
+        $sumAsset = null;
+        foreach ($release['assets'] as $asset) {
+            if (preg_match('/^rclone-v[0-9.]+-windows-amd64\.zip$/', $asset['name'])) {
+                $zipAsset = $asset;
+            } elseif ($asset['name'] === 'SHA256SUMS') {
+                $sumAsset = $asset;
+            }
+        }
+        $prefix = 'https://github.com/' . self::RCLONE_REPO . '/releases/download/';
+        if (!$zipAsset || !$sumAsset || strpos($zipAsset['browser_download_url'], $prefix) !== 0 || strpos($sumAsset['browser_download_url'], $prefix) !== 0) {
+            throw new Exception('لم يتم العثور على ملف rclone لويندوز');
+        }
+
+        $sums = self::httpGet($sumAsset['browser_download_url']);
+        if (!preg_match('/^([a-f0-9]{64})\s+\*?' . preg_quote($zipAsset['name'], '/') . '$/mi', $sums, $m)) {
+            throw new Exception('لم يتم العثور على البصمة SHA-256 للملف');
+        }
+        $expected = strtolower($m[1]);
+
+        $toolDir = dirname(self::rclonePath());
+        if (!is_dir($toolDir) && !@mkdir($toolDir, 0777, true)) {
+            throw new Exception('تعذر إنشاء المجلد ' . $toolDir);
+        }
+        $zipFile = $toolDir . '/rclone-download.zip';
+        self::httpGet($zipAsset['browser_download_url'], array(), $zipFile);
+        if (strtolower((string)hash_file('sha256', $zipFile)) !== $expected) {
+            @unlink($zipFile);
+            throw new Exception('البصمة SHA-256 غير مطابقة، تم إلغاء التثبيت');
+        }
+
+        $newExe = self::rclonePath() . '.new';
+        @unlink($newExe);
+        if (class_exists('ZipArchive')) {
+            $zip = new ZipArchive();
+            if ($zip->open($zipFile) !== true) {
+                @unlink($zipFile);
+                throw new Exception('تعذر فتح ملف rclone المضغوط');
+            }
+            $entry = null;
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $name = $zip->getNameIndex($i);
+                if (preg_match('#^[^/]+/rclone\.exe$#', $name)) {
+                    $entry = $name;
+                    break;
+                }
+            }
+            $stream = $entry !== null ? $zip->getStream($entry) : false;
+            if ($stream) {
+                $out = fopen($newExe, 'wb');
+                stream_copy_to_stream($stream, $out);
+                fclose($out);
+                fclose($stream);
+            }
+            $zip->close();
+        } else {
+            $extractDir = $toolDir . '/rclone-extract';
+            self::run(array('powershell', '-NoProfile', '-NonInteractive', '-Command',
+                'Expand-Archive -LiteralPath ' . escapeshellarg($zipFile) . ' -DestinationPath ' . escapeshellarg($extractDir) . ' -Force'), 300);
+            $found = glob($extractDir . '/*/rclone.exe');
+            if ($found) {
+                @copy($found[0], $newExe);
+            }
+        }
+        @unlink($zipFile);
+        if (!is_file($newExe) || file_get_contents($newExe, false, null, 0, 2) !== 'MZ') {
+            @unlink($newExe);
+            throw new Exception('تعذر استخراج rclone.exe');
+        }
+        @unlink(self::rclonePath());
+        if (!@rename($newExe, self::rclonePath())) {
+            throw new Exception('تعذر حفظ rclone.exe (قد يكون قيد التشغيل)');
+        }
+        return self::rcloneVersion() ?: $release['tag_name'];
+    }
+}

@@ -91,12 +91,27 @@ execInBackground($_SERVER['DOCUMENT_ROOT']."/aqary/mysqldump.bat");
 $fpwrite = fopen("schedual.time", "w+");
 fwrite($fpwrite, time());
 fclose($fpwrite);
+// sqldump holds full database backups: make sure the web server never serves it
+$sqldumpHtaccess = __DIR__ . '/sqldump/.htaccess';
+if (is_dir(__DIR__ . '/sqldump') && !is_file($sqldumpHtaccess)) {
+    @file_put_contents($sqldumpHtaccess, "# Database backups: never served over the web.\r\n<IfModule mod_authz_core.c>\r\n    Require all denied\r\n</IfModule>\r\n<IfModule !mod_authz_core.c>\r\n    Order deny,allow\r\n    Deny from all\r\n</IfModule>\r\n");
+}
+
+// Copy the newest backup to the extra locations set in admin/copydatabase.hnt
+$backupCopyResults = array();
+try {
+    require_once __DIR__ . '/lib/backup_targets.hnt';
+    $backupCopyResults = BackupTargets::copyToAll();
+} catch (Throwable $e) {
+    error_log('Backup copy failed: ' . $e->getMessage());
+}
 execInBackground($_SERVER['DOCUMENT_ROOT']."/aqary/registerall.bat");
 
 header('Content-Type: application/json; charset=utf-8');
 echo json_encode([
     'success' => true,
-    'message' => 'تم التحديث بنجاح'
+    'message' => 'تم التحديث بنجاح',
+    'backup_copies' => $backupCopyResults
 ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
 ?>

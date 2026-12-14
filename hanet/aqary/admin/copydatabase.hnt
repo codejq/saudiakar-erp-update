@@ -56,6 +56,80 @@ if (isset($_POST['create_backup']) && $_POST['create_backup'] == '1') {
     }
 }
 
+// Extra copy locations (folders, synced folders, Dropbox / OneDrive / Google Drive)
+require_once __DIR__ . '/../lib/backup_targets.hnt';
+$btIsAdmin = (($_SESSION['userforv'] ?? '') == '4');
+if (empty($_SESSION['bt_csrf'])) {
+    $_SESSION['bt_csrf'] = bin2hex(random_bytes(16));
+}
+
+if ($is_ajax_request && isset($_POST['bt_action'])) {
+    $btAction = (string)$_POST['bt_action'];
+    $btReply = function ($success, $message, $extra = array()) {
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(array_merge(array('success' => (bool)$success, 'message' => $message), $extra), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    };
+    if (!hash_equals($_SESSION['bt_csrf'], (string)($_POST['bt_csrf'] ?? ''))) {
+        $btReply(false, 'انتهت صلاحية الصفحة، حدّثها وحاول مرة أخرى');
+    }
+    // Copying the latest backup is allowed to anyone who can make a backup;
+    // changing locations (which hold cloud sign-in tokens) needs a system admin.
+    if ($btAction !== 'copy_now' && !$btIsAdmin) {
+        $btReply(false, 'هذه العملية متاحة لمدير النظام فقط');
+    }
+    session_write_close(); // long actions must not block the user's other pages
+    try {
+        switch ($btAction) {
+            case 'auth_start':
+                $started = BackupTargets::startAuthorize($_POST['provider'] ?? '', $_POST['name'] ?? '', $_POST['path'] ?? '', $_POST['keep_days'] ?? 0);
+                $btReply(true, 'تم فتح صفحة تسجيل الدخول', array('url' => $started['url']));
+            case 'auth_poll':
+                $poll = BackupTargets::pollAuthorize();
+                $btReply($poll['state'] !== 'failed', $poll['message'] ?? '', $poll);
+            case 'auth_cancel':
+                BackupTargets::cancelAuthorize();
+                $btReply(true, 'تم الإلغاء');
+            case 'add_folder':
+                $target = BackupTargets::addFolder($_POST['name'] ?? '', $_POST['provider'] ?? 'folder', $_POST['path'] ?? '', $_POST['keep_days'] ?? 0);
+                $test = BackupTargets::test($target['id']);
+                $btReply(true, 'تمت إضافة الموقع' . ($test['ok'] ? '' : ' لكن الاختبار فشل: ' . $test['message']), array('test_ok' => $test['ok']));
+            case 'add_cloud':
+                $added = BackupTargets::addCloud($_POST['name'] ?? '', $_POST['provider'] ?? '', $_POST['token'] ?? '', $_POST['path'] ?? '', $_POST['keep_days'] ?? 0);
+                $btReply(true, $added['test']['ok'] ? 'تم ربط الحساب واختباره بنجاح' : $added['test']['message'], array('test_ok' => $added['test']['ok']));
+            case 'toggle':
+                BackupTargets::setEnabled((string)($_POST['id'] ?? ''), ($_POST['enabled'] ?? '0') === '1');
+                $btReply(true, 'تم الحفظ');
+            case 'delete':
+                BackupTargets::delete((string)($_POST['id'] ?? ''));
+                $btReply(true, 'تم حذف الموقع');
+            case 'test':
+                $test = BackupTargets::test((string)($_POST['id'] ?? ''));
+                $btReply($test['ok'], $test['message']);
+            case 'install_rclone':
+                $version = BackupTargets::installRclone();
+                $btReply(true, 'تم تثبيت rclone ' . $version);
+            case 'copy_now':
+                $latest = BackupTargets::latestBackup();
+                if ($latest === '') {
+                    $btReply(false, 'لا توجد نسخة احتياطية لنسخها');
+                }
+                $results = BackupTargets::copyToAll($latest);
+                if (!$results) {
+                    $btReply(true, 'لا توجد مواقع مفعّلة', array('results' => array()));
+                }
+                $failed = count(array_filter($results, function ($r) { return !$r['ok']; }));
+                $btReply($failed === 0, $failed === 0
+                    ? 'تم نسخ ' . basename($latest) . ' إلى ' . count($results) . ' موقع'
+                    : 'فشل النسخ إلى ' . $failed . ' من ' . count($results) . ' موقع', array('results' => $results));
+            default:
+                $btReply(false, 'عملية غير معروفة');
+        }
+    } catch (Exception $e) {
+        $btReply(false, $e->getMessage());
+    }
+}
+
 // Process restore request
 if (isset($_POST['restore_backup']) && $_POST['restore_backup'] == '1') {
     $restorePassword = isset($_POST['restore_password']) ? trim($_POST['restore_password']) : '';
@@ -243,6 +317,153 @@ if ($is_ajax_request) {
                             </div>
                         </div>
                     </div>
+                </div>
+            </div>
+
+            <!-- Extra copy locations -->
+            <?php
+            $btTargets = BackupTargets::all();
+            $btStatuses = BackupTargets::statuses();
+            $btRclone = BackupTargets::rcloneInstalled();
+            $btProviderLabels = array('folder' => 'مجلد') + BackupTargets::$providers;
+            ?>
+            <div class="card shadow-sm border-0 mb-4" id="backupTargetsCard">
+                <div class="card-header text-white d-flex justify-content-between align-items-center" style="background: linear-gradient(135deg, #0d6efd 0%, #066d96 100%);">
+                    <h4 class="mb-0"><i class="bi bi-cloud-upload-fill me-2"></i>مواقع إضافية لحفظ النسخ</h4>
+                    <button type="button" class="btn btn-light btn-sm" id="btCopyNow" <?= $btTargets ? '' : 'disabled' ?>>
+                        <i class="bi bi-cloud-arrow-up me-1"></i>نسخ آخر نسخة الآن
+                    </button>
+                </div>
+                <div class="card-body p-4">
+                    <p class="text-muted mb-3">
+                        بعد كل نسخة احتياطية (اليومية أو اليدوية) تُنسخ آخر نسخة إلى كل المواقع المفعّلة هنا.
+                        الموقع إما مجلد (قرص آخر، فلاش، مجلد شبكة، أو مجلد يزامنه تطبيق Dropbox أو OneDrive أو Google Drive على هذا الجهاز)،
+                        أو رفع مباشر إلى الحساب السحابي بدون تطبيق على الجهاز.
+                    </p>
+
+                    <div class="table-responsive mb-3">
+                        <table class="table table-sm align-middle mb-0">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>الاسم</th>
+                                    <th>الطريقة</th>
+                                    <th>المسار</th>
+                                    <th>الاحتفاظ</th>
+                                    <th>آخر نتيجة</th>
+                                    <th>مفعّل</th>
+                                    <th></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                            <?php if (!$btTargets): ?>
+                                <tr><td colspan="7" class="text-center text-muted py-3">لم تتم إضافة مواقع بعد</td></tr>
+                            <?php endif; ?>
+                            <?php foreach ($btTargets as $bt):
+                                $btStatus = $btStatuses[$bt['id']] ?? null;
+                                $btMethod = $bt['method'] === 'rclone'
+                                    ? 'رفع مباشر - ' . ($btProviderLabels[$bt['provider']] ?? $bt['provider'])
+                                    : ($bt['provider'] === 'folder' ? 'مجلد' : 'مجلد متزامن - ' . ($btProviderLabels[$bt['provider']] ?? $bt['provider']));
+                            ?>
+                                <tr>
+                                    <td><?= htmlspecialchars($bt['name'], ENT_QUOTES, 'UTF-8') ?></td>
+                                    <td><?= htmlspecialchars($btMethod, ENT_QUOTES, 'UTF-8') ?></td>
+                                    <td dir="ltr" class="small"><?= htmlspecialchars($bt['path'], ENT_QUOTES, 'UTF-8') ?></td>
+                                    <td><?= (int)$bt['keep_days'] > 0 ? (int)$bt['keep_days'] . ' يوم' : 'الكل' ?></td>
+                                    <td class="small">
+                                        <?php if ($btStatus): ?>
+                                            <span class="badge <?= $btStatus['ok'] ? 'bg-success' : 'bg-danger' ?>"><?= $btStatus['ok'] ? 'نجح' : 'فشل' ?></span>
+                                            <?= htmlspecialchars($btStatus['time'], ENT_QUOTES, 'UTF-8') ?><br>
+                                            <span class="text-muted"><?= htmlspecialchars(trim(($btStatus['file'] ? $btStatus['file'] . ' - ' : '') . $btStatus['message']), ENT_QUOTES, 'UTF-8') ?></span>
+                                        <?php else: ?>
+                                            <span class="text-muted">-</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <div class="form-check form-switch m-0">
+                                            <input class="form-check-input bt-toggle" type="checkbox" data-id="<?= htmlspecialchars($bt['id'], ENT_QUOTES, 'UTF-8') ?>" <?= !empty($bt['enabled']) ? 'checked' : '' ?> <?= $btIsAdmin ? '' : 'disabled' ?>>
+                                        </div>
+                                    </td>
+                                    <td class="text-nowrap">
+                                        <?php if ($btIsAdmin): ?>
+                                        <button type="button" class="btn btn-outline-primary btn-sm bt-test" data-id="<?= htmlspecialchars($bt['id'], ENT_QUOTES, 'UTF-8') ?>">اختبار</button>
+                                        <button type="button" class="btn btn-outline-danger btn-sm bt-delete" data-id="<?= htmlspecialchars($bt['id'], ENT_QUOTES, 'UTF-8') ?>" data-name="<?= htmlspecialchars($bt['name'], ENT_QUOTES, 'UTF-8') ?>"><i class="bi bi-trash"></i></button>
+                                        <?php endif; ?>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <?php if ($btIsAdmin): ?>
+                    <div class="border rounded p-3 bg-light">
+                        <h6 class="mb-3"><i class="bi bi-plus-circle me-1"></i>إضافة موقع</h6>
+                        <div class="row g-2">
+                            <div class="col-md-4">
+                                <label class="form-label small mb-1">النوع</label>
+                                <select class="form-select form-select-sm" id="btKind">
+                                    <optgroup label="مجلد">
+                                        <option value="folder:folder">مجلد / قرص / شبكة</option>
+                                        <option value="folder:dropbox">مجلد Dropbox المتزامن</option>
+                                        <option value="folder:onedrive">مجلد OneDrive المتزامن</option>
+                                        <option value="folder:gdrive">مجلد Google Drive المتزامن</option>
+                                    </optgroup>
+                                    <optgroup label="رفع مباشر (rclone)">
+                                        <option value="rclone:dropbox">Dropbox</option>
+                                        <option value="rclone:onedrive">OneDrive</option>
+                                        <option value="rclone:gdrive">Google Drive</option>
+                                    </optgroup>
+                                </select>
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label small mb-1">الاسم</label>
+                                <input type="text" class="form-control form-control-sm" id="btName" maxlength="80" placeholder="مثال: نسخة الفرع الرئيسي">
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label small mb-1">الاحتفاظ (يوم)</label>
+                                <input type="number" class="form-control form-control-sm" id="btKeep" min="0" max="3650" value="30">
+                                <small class="text-muted">0 = لا تحذف شيئاً</small>
+                            </div>
+                            <div class="col-md-12">
+                                <label class="form-label small mb-1" id="btPathLabel">مسار المجلد على هذا الجهاز</label>
+                                <input type="text" class="form-control form-control-sm" id="btPath" dir="ltr" placeholder="E:\aqary-backup">
+                                <small class="text-muted" id="btPathHelp">مسار كامل مثل E:\aqary-backup أو \\server\share\backup. يجب أن يكون لخدمة الويب على هذا الجهاز صلاحية الكتابة فيه.</small>
+                            </div>
+                            <div class="col-md-12 d-none" id="btCloudBox">
+                                <div class="alert alert-info py-2 small mb-2">
+                                    اضغط <strong>ربط الحساب</strong>: تُفتح صفحة تسجيل الدخول في المتصفح على هذا الجهاز، سجّل الدخول ووافق،
+                                    وسيُضاف الموقع تلقائياً بعد الموافقة.
+                                    <?php if (!$btRclone): ?>عند أول ربط يتم تنزيل أداة rclone تلقائياً (حوالي 32 ميجابايت).<?php endif; ?>
+                                </div>
+                                <div class="alert alert-warning py-2 small mb-2 d-none" id="btAuthWait">
+                                    <div class="d-flex align-items-center">
+                                        <span class="spinner-border spinner-border-sm me-2"></span>
+                                        <div class="flex-grow-1">
+                                            بانتظار تسجيل الدخول والموافقة في المتصفح...
+                                            <a href="#" target="_blank" rel="noopener" id="btAuthLink">إذا لم تفتح الصفحة اضغط هنا</a>
+                                        </div>
+                                        <button type="button" class="btn btn-outline-secondary btn-sm" id="btAuthCancel">إلغاء</button>
+                                    </div>
+                                </div>
+                                <details class="small">
+                                    <summary class="text-muted">طريقة بديلة: لصق رمز الربط يدوياً (إذا كان المتصفح على جهاز آخر)</summary>
+                                    <div class="mt-2">
+                                        على جهاز فيه متصفح وأداة rclone نفّذ
+                                        <code dir="ltr" id="btAuthCmd">rclone authorize "dropbox"</code>
+                                        ثم الصق الناتج الذي يظهر بين <code dir="ltr">---&gt;</code> و <code dir="ltr">&lt;---End paste</code> واضغط <strong>إضافة بالرمز</strong>.
+                                        <textarea class="form-control form-control-sm mt-1" id="btToken" rows="3" dir="ltr" placeholder='{"access_token":"...","token_type":"Bearer","refresh_token":"...","expiry":"..."}'></textarea>
+                                        <div class="text-end mt-1">
+                                            <button type="button" class="btn btn-outline-primary btn-sm" id="btAddToken">إضافة بالرمز</button>
+                                        </div>
+                                    </div>
+                                </details>
+                            </div>
+                            <div class="col-12 text-end">
+                                <button type="button" class="btn btn-primary btn-sm" id="btAdd"><i class="bi bi-plus-lg me-1"></i>إضافة واختبار</button>
+                            </div>
+                        </div>
+                    </div>
+                    <?php endif; ?>
                 </div>
             </div>
 
@@ -516,6 +737,12 @@ $(document).ready(function() {
                         if (response.success) {
                             showBootstrapNotification(response.message, 'success', 6000);
 
+                            // Copy the new backup to the extra locations, then reload
+                            if (<?= json_encode((bool)array_filter(BackupTargets::all(), function ($t) { return !empty($t['enabled']); })) ?> && typeof window.btCopyNow === 'function') {
+                                window.btCopyNow(true);
+                                return;
+                            }
+
                             // Reload page after 2 seconds to show new backup
                             setTimeout(function() {
                                 window.location.reload();
@@ -646,6 +873,156 @@ $(document).ready(function() {
     $('#restorePasswordModal').on('shown.bs.modal', function() {
         $('#restorePassword').focus();
     });
+});
+</script>
+
+<script>
+// Extra copy locations (lib/backup_targets.hnt)
+$(function () {
+    const btCsrf = <?= json_encode($_SESSION['bt_csrf']) ?>;
+    const authNames = { dropbox: 'dropbox', onedrive: 'onedrive', gdrive: 'drive' };
+
+    function btPost(data, timeoutMs) {
+        data.ajax_submit = '1';
+        data.bt_csrf = btCsrf;
+        return $.ajax({ url: 'copydatabase.hnt', type: 'POST', data: data, dataType: 'json', timeout: timeoutMs || 120000 });
+    }
+
+    function btNotify(response, reload) {
+        const ok = response && response.success;
+        let msg = (response && response.message) || 'حدث خطأ';
+        if (response && Array.isArray(response.results) && response.results.length) {
+            msg += ': ' + response.results.map(function (r) { return r.name + ' (' + (r.ok ? 'نجح' : r.message) + ')'; }).join('، ');
+        }
+        showBootstrapNotification(msg, ok ? 'success' : 'error', ok ? 5000 : 10000);
+        if (reload) { setTimeout(function () { window.location.reload(); }, 1500); }
+    }
+
+    function btFail(xhr, status) {
+        $('#loadingOverlay').fadeOut();
+        showBootstrapNotification(status === 'timeout' ? 'انتهت مهلة الانتظار، راجع آخر نتيجة بعد قليل' : 'حدث خطأ في الاتصال بالخادم', 'error', 8000);
+    }
+
+    function btBusy(text) {
+        $('#loadingOverlay').fadeIn();
+        $('#loadingMessage').text(text);
+        $('#loadingSubtext').text('قد تستغرق هذه العملية عدة دقائق');
+    }
+
+    function btKindChanged() {
+        const kind = ($('#btKind').val() || 'folder:folder').split(':');
+        const cloud = kind[0] === 'rclone';
+        $('#btCloudBox').toggleClass('d-none', !cloud);
+        $('#btAdd').html(cloud ? '<i class="bi bi-link-45deg me-1"></i>ربط الحساب' : '<i class="bi bi-plus-lg me-1"></i>إضافة واختبار');
+        if (cloud) {
+            $('#btPathLabel').text('اسم المجلد داخل الحساب السحابي');
+            $('#btPath').attr('placeholder', 'aqary-backup');
+            $('#btPathHelp').text('يُنشأ المجلد تلقائياً إن لم يكن موجوداً.');
+            $('#btAuthCmd').text('rclone authorize "' + authNames[kind[1]] + '"');
+        } else {
+            $('#btPathLabel').text('مسار المجلد على هذا الجهاز');
+            $('#btPath').attr('placeholder', kind[1] === 'folder' ? 'E:\\aqary-backup' : 'C:\\Users\\name\\' + (kind[1] === 'dropbox' ? 'Dropbox' : (kind[1] === 'onedrive' ? 'OneDrive' : 'Google Drive')) + '\\aqary-backup');
+            $('#btPathHelp').text(kind[1] === 'folder'
+                ? 'مسار كامل مثل E:\\aqary-backup أو \\\\server\\share\\backup. يجب أن يكون لخدمة الويب على هذا الجهاز صلاحية الكتابة فيه.'
+                : 'مجلد داخل مجلد التطبيق المتزامن على هذا الجهاز. التطبيق يجب أن يكون مثبتاً ومسجلاً ويعمل حتى تُرفع الملفات.');
+        }
+    }
+    $('#btKind').on('change', btKindChanged);
+    btKindChanged();
+
+    function btFields() {
+        const kind = ($('#btKind').val() || 'folder:folder').split(':');
+        return {
+            kind: kind,
+            data: { provider: kind[1], name: $('#btName').val(), path: $('#btPath').val(), keep_days: $('#btKeep').val() }
+        };
+    }
+
+    let btPollTimer = null;
+    function btStopWaiting() {
+        if (btPollTimer) { clearInterval(btPollTimer); btPollTimer = null; }
+        $('#btAuthWait').addClass('d-none');
+        $('#btAdd, #btAddToken, #btKind').prop('disabled', false);
+    }
+    function btPoll() {
+        btPost({ bt_action: 'auth_poll' }, 60000).done(function (r) {
+            if (r.state === 'waiting') {
+                if (r.url) { $('#btAuthLink').attr('href', r.url); }
+                return;
+            }
+            btStopWaiting();
+            if (r.state === 'done') {
+                btNotify({ success: r.ok, message: r.message }, true);
+            } else if (r.state === 'failed') {
+                btNotify(r, false);
+            }
+        });
+    }
+
+    $('#btAdd').on('click', function () {
+        const f = btFields();
+        if (f.kind[0] === 'rclone') {
+            // One click: rclone opens the sign-in page, the page waits for the answer
+            btBusy('جاري تجهيز الربط وفتح صفحة تسجيل الدخول...');
+            btPost($.extend({ bt_action: 'auth_start' }, f.data), 1200000).done(function (r) {
+                $('#loadingOverlay').fadeOut();
+                if (!r.success) { btNotify(r, false); return; }
+                $('#btAuthLink').attr('href', r.url);
+                $('#btAuthWait').removeClass('d-none');
+                $('#btAdd, #btAddToken, #btKind').prop('disabled', true);
+                btPollTimer = setInterval(btPoll, 3000);
+            }).fail(btFail);
+            return;
+        }
+        btBusy('جاري إضافة الموقع واختباره...');
+        btPost($.extend({ bt_action: 'add_folder' }, f.data)).done(function (r) {
+            $('#loadingOverlay').fadeOut();
+            btNotify(r, r.success);
+        }).fail(btFail);
+    });
+
+    $('#btAddToken').on('click', function () {
+        const f = btFields();
+        btBusy('جاري ربط الحساب واختباره...');
+        btPost($.extend({ bt_action: 'add_cloud', token: $('#btToken').val() }, f.data), 1200000).done(function (r) {
+            $('#loadingOverlay').fadeOut();
+            btNotify(r, r.success);
+        }).fail(btFail);
+    });
+
+    $('#btAuthCancel').on('click', function () {
+        btStopWaiting();
+        btPost({ bt_action: 'auth_cancel' });
+    });
+
+    $('.bt-toggle').on('change', function () {
+        btPost({ bt_action: 'toggle', id: $(this).data('id'), enabled: this.checked ? '1' : '0' })
+            .done(function (r) { btNotify(r, false); }).fail(btFail);
+    });
+
+    $('.bt-test').on('click', function () {
+        btBusy('جاري الاختبار...');
+        btPost({ bt_action: 'test', id: $(this).data('id') }).done(function (r) {
+            $('#loadingOverlay').fadeOut();
+            btNotify(r, true);
+        }).fail(btFail);
+    });
+
+    $('.bt-delete').on('click', function () {
+        const id = $(this).data('id');
+        confirm('حذف الموقع "' + $(this).data('name') + '"؟ لن تُحذف النسخ الموجودة فيه.', 'تأكيد الحذف', function () {
+            btPost({ bt_action: 'delete', id: id }).done(function (r) { btNotify(r, r.success); }).fail(btFail);
+        });
+    });
+
+    window.btCopyNow = function (afterBackup) {
+        btBusy('جاري نسخ آخر نسخة إلى المواقع الإضافية...');
+        btPost({ bt_action: 'copy_now' }, 3600000).done(function (r) {
+            $('#loadingOverlay').fadeOut();
+            btNotify(r, true);
+        }).fail(btFail);
+    };
+    $('#btCopyNow').on('click', function () { window.btCopyNow(false); });
 });
 </script>
 
