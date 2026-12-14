@@ -29,6 +29,7 @@ define('BATCH_SIZE', 50); // Process 50 messages at a time
 define('MAX_RETRIES', 3);
 define('MESSAGE_DELAY', 5); // 5 seconds between messages to avoid WhatsApp blocking
 define('RUN_BUDGET', 240); // Start no new message after 240 s (time limit is 300 s)
+define('MAX_BULK_WAIT', 30); // Wait up to 30 s for a bulk gap; a longer wait is left to the next run
 
 // whatsapp_init.hnt already created $whatsappAPI for the local service (direct connection).
 
@@ -73,11 +74,36 @@ function processQueue() {
     $startedAt = time();
     $stoppedReason = '';
 
+    // Bulk messages (bulk_send.hnt) carry send_gap in their metadata: keep at
+    // least that many seconds between two bulk sends, across runs as well, so a
+    // backlog is not sent in a burst that gets the number banned.
+    $lastBulkSentAt = (int)wa_get_setting('bulk_last_sent_at', '0');
+    $bulkPaused = false;
+
     while ($message = mysqli_fetch_assoc($result)) {
         // Leave the rest for the next run instead of being cut off mid-send.
         if (time() - $startedAt > RUN_BUDGET) {
             $stoppedReason = 'time_budget';
             break;
+        }
+
+        $messageMeta = wa_queue_metadata($message['metadata']);
+        $bulkGap = (!empty($messageMeta['bulk_send']) && isset($messageMeta['send_gap']))
+            ? max(0, (int)$messageMeta['send_gap'])
+            : 0;
+        if ($bulkGap > 0) {
+            if ($bulkPaused) {
+                continue;
+            }
+            $wait = $lastBulkSentAt + $bulkGap - time();
+            if ($wait > 0) {
+                if ($wait > MAX_BULK_WAIT || (time() - $startedAt + $wait) > RUN_BUDGET) {
+                    // Leave the remaining bulk messages for a later run.
+                    $bulkPaused = true;
+                    continue;
+                }
+                sleep($wait);
+            }
         }
 
         $processed++;
@@ -100,6 +126,11 @@ function processQueue() {
         // Determine message type and send DIRECTLY using WhatsAppAPI class
         // IMPORTANT: Use *Direct() methods to bypass queue and actually send via HTTP
         $sendResult = null;
+
+        if ($bulkGap > 0) {
+            $lastBulkSentAt = time();
+            wa_set_setting('bulk_last_sent_at', (string)$lastBulkSentAt);
+        }
 
         if ($message['attachment_path'] && file_exists($message['attachment_path'])) {
             // Send file using API class (direct method - bypasses queue)
