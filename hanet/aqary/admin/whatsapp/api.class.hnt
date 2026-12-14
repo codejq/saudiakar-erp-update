@@ -3,12 +3,20 @@
 /**
  * WhatsApp API Class
  * ====================================
- * Class for communicating with WhatsApp service
- * Based on working implementation from communicationActions.js
+ * Talks to the local WhatsApp service (go-whatsapp-web-multidevice, "GOWA")
+ * installed in Y:\whatsapp and listening on 127.0.0.1:8010 (see .env there).
  *
- * @author WhatsApp Module
- * @version 2.0
- * @date 2025-10-19
+ * Works with GOWA v8 and v10:
+ * - Both versions share the device routes /devices/{device_id}/login,
+ *   /login/code, /logout and /status, and the X-Device-Id header for sends.
+ * - v10 removed /app/login, /app/login-with-code, /app/logout and /app/devices,
+ *   and wraps lists in results.data (v8 returns the array in results).
+ * - v10 answers GET /app/info with its version; v8 answers 404.
+ *
+ * Server-side PHP calls the service directly. Only the browser goes through
+ * api_proxy.php / ws_proxy.php, because port 8010 is local to the server.
+ *
+ * @version 3.0 (2026-12-14: GOWA v10 compatibility)
  */
 
 class WhatsAppAPI
@@ -18,116 +26,349 @@ class WhatsAppAPI
     private $timeout = 30;
     private $lastError = '';
     private $lastResponse = null;
+    private $lastHttpCode = 0;
     private $companyId;
     private $password;
+    private $deviceId = null;
+    private $serviceInfo = null;
 
     /**
-     * Constructor
-     * @param string $serviceUrl WhatsApp message server URL (use 'proxy' for application proxy, or direct URL like 'http://localhost:8010')
-     * @param string $portNumber WhatsApp port number for this instance (not used in direct mode)
-     * @param string $companyId Company ID for authentication
-     * @param string $password Password for authentication
+     * @param string $serviceUrl Service URL, e.g. 'http://127.0.0.1:8010' ('proxy' or empty = local service)
+     * @param string $portNumber Port used when no URL is given
+     * @param string $companyId  Basic Auth user (only if the service uses --basic-auth)
+     * @param string $password   Basic Auth password
      */
-    public function __construct($serviceUrl = 'http://localhost:8010', $portNumber = '8010', $companyId = 'default', $password = '')
+    public function __construct($serviceUrl = 'http://127.0.0.1:8010', $portNumber = '8010', $companyId = 'default', $password = '')
     {
-        // If serviceUrl is 'proxy', use application proxy instead of direct connection
-        if ($serviceUrl === 'proxy') {
-            $this->serviceUrl = 'PROXY'; // Special marker
-        } else {
-            $this->serviceUrl = rtrim($serviceUrl, '/');
-        }
-
         $this->portNumber = $portNumber;
+        $this->serviceUrl = self::normalizeServiceUrl($serviceUrl, $portNumber);
         $this->companyId = $companyId;
         $this->password = $password;
     }
 
     /**
-     * Get Basic Auth header
-     * @return string
+     * Normalize the configured service URL.
+     * The service binds 127.0.0.1 only, and "localhost" can resolve to ::1 first on Windows.
      */
+    public static function normalizeServiceUrl($url, $portNumber = '8010')
+    {
+        $url = trim((string)$url);
+        if ($url === '' || $url === 'proxy' || $url === 'PROXY') {
+            $url = 'http://127.0.0.1:' . ($portNumber ? $portNumber : '8010');
+        }
+        if (!preg_match('~^https?://~i', $url)) {
+            $url = 'http://' . $url;
+        }
+        $url = preg_replace('~^(https?://)localhost(?=[:/]|$)~i', '${1}127.0.0.1', $url);
+        return rtrim($url, '/');
+    }
+
+    public function getServiceUrl()
+    {
+        return $this->serviceUrl;
+    }
+
     private function getAuthHeader()
     {
-        $authString = $this->companyId . ':' . $this->password;
-        return 'Basic ' . base64_encode($authString);
+        return 'Basic ' . base64_encode($this->companyId . ':' . $this->password);
     }
 
     /**
-     * Check if WhatsApp service is running and account is connected
-     * Uses WebSocket proxy to avoid exposing port 8010
+     * Running service version.
+     * @return array reachable (bool), version ('10.3.0' or ''), major (10, 8, or 0 when unreachable)
+     */
+    public function getServiceInfo($refresh = false)
+    {
+        if ($this->serviceInfo !== null && !$refresh) {
+            return $this->serviceInfo;
+        }
+
+        $info = array('reachable' => false, 'version' => '', 'major' => 0);
+        try {
+            $response = $this->makeRequest('GET', '/app/info', array(), false, false);
+            $info['reachable'] = true;
+            if (isset($response['results']['version'])) {
+                $info['version'] = ltrim((string)$response['results']['version'], 'vV');
+                $info['major'] = (int)$info['version'];
+            }
+        } catch (Exception $e) {
+            if ($this->lastHttpCode > 0) {
+                // v8 has no /app/info.
+                $info['reachable'] = true;
+                $info['major'] = 8;
+            } else {
+                $info['error'] = $e->getMessage();
+            }
+        }
+
+        if ($info['reachable'] && $info['major'] === 0) {
+            $info['major'] = 8;
+        }
+
+        return $this->serviceInfo = $info;
+    }
+
+    /**
+     * All device slots registered in the service.
+     * @return array Rows with id, state, created_at and, when known, jid / display_name / phone_number
+     */
+    public function listDevices()
+    {
+        $response = $this->makeRequest('GET', '/devices', array(), false, false);
+        $rows = isset($response['results']) ? $response['results'] : array();
+
+        // v10: {data: [...], pagination: {...}}; v8: [...] (or null when empty)
+        if (is_array($rows) && isset($rows['data']) && is_array($rows['data'])) {
+            $rows = $rows['data'];
+        }
+
+        if (!is_array($rows)) {
+            return array();
+        }
+
+        $devices = array();
+        foreach ($rows as $row) {
+            if (is_array($row) && isset($row['id']) && $row['id'] !== '') {
+                $devices[] = $row;
+            }
+        }
+        return $devices;
+    }
+
+    /**
+     * Device slot used by this system.
+     * Order: the saved slot if it still exists, a logged-in slot, the first slot,
+     * or a new slot named with the system's device key (as index.hnt registered before).
+     * @return string Device ID, or '' when the service cannot be reached
+     */
+    public function getDeviceId()
+    {
+        if ($this->deviceId !== null) {
+            return $this->deviceId;
+        }
+
+        try {
+            $devices = $this->listDevices();
+        } catch (Exception $e) {
+            return '';
+        }
+
+        $saved = function_exists('wa_get_setting') ? trim((string)wa_get_setting('device_id', '')) : '';
+        $chosen = '';
+
+        foreach ($devices as $device) {
+            if ($saved !== '' && (string)$device['id'] === $saved) {
+                $chosen = $saved;
+                break;
+            }
+        }
+
+        if ($chosen === '') {
+            foreach (array_slice($devices, 0, 10) as $device) {
+                try {
+                    $status = $this->makeRequest('GET', '/devices/' . rawurlencode($device['id']) . '/status', array(), false, false);
+                    if (!empty($status['results']['is_logged_in'])) {
+                        $chosen = (string)$device['id'];
+                        break;
+                    }
+                } catch (Exception $e) {
+                    // Try the next slot.
+                }
+            }
+        }
+
+        if ($chosen === '' && !empty($devices)) {
+            $chosen = (string)$devices[0]['id'];
+        }
+
+        if ($chosen === '') {
+            $chosen = $this->createDevice();
+        }
+
+        if ($chosen !== '' && $chosen !== $saved && function_exists('wa_set_setting')) {
+            wa_set_setting('device_id', $chosen, 'WhatsApp service device slot used by the system');
+        }
+
+        return $this->deviceId = $chosen;
+    }
+
+    /**
+     * Register a device slot named with the system key (admin/offers/ApiKey.php).
+     */
+    private function createDevice()
+    {
+        $newId = '';
+        try {
+            if (!function_exists('getApiKey')) {
+                @include_once __DIR__ . '/../offers/ApiKey.php';
+            }
+            if (function_exists('getApiKey')) {
+                $newId = trim((string)getApiKey());
+            }
+        } catch (Throwable $e) {
+            $newId = '';
+        }
+
+        $newId = preg_replace('/[^A-Za-z0-9_\-]/', '', $newId);
+        if ($newId === '') {
+            $newId = 'aqary';
+        }
+
+        try {
+            $response = $this->makeRequest('POST', '/devices', array('device_id' => $newId), false, false);
+            if (isset($response['results']['id']) && $response['results']['id'] !== '') {
+                return (string)$response['results']['id'];
+            }
+            return $newId;
+        } catch (Exception $e) {
+            return '';
+        }
+    }
+
+    /**
+     * Status of this system's device.
+     * @return array success, device_id, is_connected, is_logged_in, jid, phone, name
+     */
+    public function getDeviceStatus()
+    {
+        try {
+            $deviceId = $this->getDeviceId();
+            if ($deviceId === '') {
+                return array('success' => false, 'error' => 'تعذر الوصول إلى خدمة واتساب');
+            }
+
+            $path = '/devices/' . rawurlencode($deviceId);
+            $response = $this->makeRequest('GET', $path . '/status', array(), false, false);
+            $results = isset($response['results']) && is_array($response['results']) ? $response['results'] : array();
+
+            $status = array(
+                'success' => true,
+                'device_id' => $deviceId,
+                'is_connected' => !empty($results['is_connected']),
+                'is_logged_in' => !empty($results['is_logged_in']),
+                'jid' => isset($results['jid']) ? (string)$results['jid'] : '',
+                'phone' => '',
+                'name' => ''
+            );
+
+            // Device info adds the account JID, phone and display name when known.
+            try {
+                $info = $this->makeRequest('GET', $path, array(), false, false);
+                $device = isset($info['results']) && is_array($info['results']) ? $info['results'] : array();
+                if ($status['jid'] === '' && !empty($device['jid'])) {
+                    $status['jid'] = (string)$device['jid'];
+                }
+                if (!empty($device['phone_number'])) {
+                    $status['phone'] = preg_replace('/[^0-9]/', '', (string)$device['phone_number']);
+                }
+                if (!empty($device['display_name'])) {
+                    $status['name'] = (string)$device['display_name'];
+                }
+            } catch (Exception $e) {
+                // Status alone is enough.
+            }
+
+            if ($status['phone'] === '' && $status['jid'] !== '') {
+                $user = explode('@', $status['jid']);
+                $user = explode(':', $user[0]);
+                $status['phone'] = preg_replace('/[^0-9]/', '', $user[0]);
+            }
+
+            return $status;
+        } catch (Exception $e) {
+            return array('success' => false, 'error' => $e->getMessage());
+        }
+    }
+
+    /**
+     * Is the service running and the account logged in?
      * @return array
      */
     public function checkServiceStatus()
     {
-        try {
-            // Use WebSocket proxy to check connection
-            $proxyUrl = dirname($_SERVER['SCRIPT_NAME']) . '/whatsapp/ws_proxy.php?action=check_connection';
-            $scheme = isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' ? 'https' : 'http';
-            $host = $_SERVER['HTTP_HOST'];
-            $fullUrl = $scheme . '://' . $host . $proxyUrl;
-
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, $fullUrl);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 10);
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            //curl_close($ch);
-
-            if ($httpCode == 200 && $response) {
-                $result = json_decode($response, true);
-                if ($result && isset($result['success']) && $result['success']) {
-                    return array(
-                        'success' => true,
-                        'connected' => true,
-                        'data' => isset($result['data']) ? $result['data'] : array()
-                    );
-                }
-            }
-
-            return array('success' => true, 'connected' => false);
-        } catch (Exception $e) {
-            return array(
-                'success' => false,
-                'connected' => false,
-                'error' => $e->getMessage()
-            );
+        $status = $this->getDeviceStatus();
+        if (!$status['success']) {
+            return array('success' => false, 'connected' => false, 'error' => $status['error']);
         }
+
+        return array(
+            'success' => true,
+            'connected' => $status['is_logged_in'],
+            'data' => $status
+        );
     }
 
     /**
      * Get QR Code for login
-     * @return array
+     * @return array success, qr_code, qr_link
      */
     public function getQRCode()
     {
         try {
-            $response = $this->makeRequest('GET', "/app/login");
+            $deviceId = $this->getDeviceId();
+            if ($deviceId === '') {
+                return array('success' => false, 'error' => 'تعذر الوصول إلى خدمة واتساب');
+            }
 
-            if ($response && isset($response['code'])) {
-                $result = array(
+            $response = $this->makeRequest('GET', '/devices/' . rawurlencode($deviceId) . '/login');
+            $results = isset($response['results']) && is_array($response['results']) ? $response['results'] : array();
+
+            $qrLink = '';
+            if (!empty($results['qr_link'])) {
+                $qrLink = (string)$results['qr_link'];
+            } elseif (!empty($response['qr_link'])) {
+                $qrLink = (string)$response['qr_link'];
+            }
+
+            if ($qrLink !== '') {
+                return array(
                     'success' => true,
-                    'qr_code' => $response['code'],
-                    'message' => isset($response['message']) ? $response['message'] : 'تم الحصول على رمز QR'
+                    'qr_code' => !empty($results['qr_code']) ? (string)$results['qr_code'] : $qrLink,
+                    'qr_link' => $qrLink,
+                    'message' => 'تم الحصول على رمز QR'
                 );
-
-                // Add QR link if available
-                if (isset($response['results']['qr_link'])) {
-                    $result['qr_link'] = $response['results']['qr_link'];
-                } elseif (isset($response['qr_link'])) {
-                    $result['qr_link'] = $response['qr_link'];
-                }
-
-                return $result;
             }
 
             return array(
                 'success' => false,
-                'error' => 'فشل الحصول على رمز QR'
+                'error' => !empty($response['message']) ? $response['message'] : 'فشل الحصول على رمز QR'
             );
         } catch (Exception $e) {
             return array('success' => false, 'error' => $e->getMessage());
         }
+    }
+
+    /**
+     * Download the QR image the service generated.
+     * Only links on the service itself are fetched.
+     * @return string|false PNG bytes
+     */
+    public function fetchQrImage($qrLink)
+    {
+        $qrLink = (string)$qrLink;
+        if (strpos($qrLink, '/') === 0) {
+            $qrLink = $this->serviceUrl . $qrLink;
+        }
+
+        $service = parse_url($this->serviceUrl);
+        $link = parse_url($qrLink);
+        if (!$service || !$link || empty($link['host'])
+            || strtolower($link['host']) !== strtolower($service['host'])
+            || (isset($link['port']) ? (int)$link['port'] : 80) !== (isset($service['port']) ? (int)$service['port'] : 80)) {
+            return false;
+        }
+
+        $ch = curl_init($qrLink);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+        if (!empty($this->password)) {
+            curl_setopt($ch, CURLOPT_HTTPHEADER, array('Authorization: ' . $this->getAuthHeader()));
+        }
+        $image = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+        return ($image !== false && $httpCode == 200) ? $image : false;
     }
 
     /**
@@ -138,21 +379,32 @@ class WhatsAppAPI
     public function loginWithCode($phoneNumber)
     {
         try {
-            // Clean and format phone number
             $phone = $this->cleanPhoneNumber($phoneNumber);
 
-            // Convert Saudi local format (05xxxxxxxx) to international (9665xxxxxxxx)
+            // Saudi local format (05xxxxxxxx or 5xxxxxxxx) to international (9665xxxxxxxx)
             if (substr($phone, 0, 2) === '05') {
                 $phone = '9665' . substr($phone, 2);
+            } elseif (strlen($phone) === 9 && substr($phone, 0, 1) === '5') {
+                $phone = '966' . $phone;
             }
 
-            $response = $this->makeRequest('GET', "/app/login-with-code?phone=" . $phone);
+            $deviceId = $this->getDeviceId();
+            if ($deviceId === '') {
+                return array('success' => false, 'error' => 'تعذر الوصول إلى خدمة واتساب');
+            }
+
+            $endpoint = '/devices/' . rawurlencode($deviceId) . '/login/code';
+            $info = $this->getServiceInfo();
+            if ($info['major'] < 10) {
+                // v8 reads the phone from the query string.
+                $endpoint .= '?phone=' . rawurlencode($phone);
+            }
+
+            $response = $this->makeRequest('POST', $endpoint, array('phone' => $phone));
 
             if ($response) {
-                // Check for pairing code in different possible response structures
                 $pairingCode = null;
 
-                // v8 API returns it in results.pair_code
                 if (isset($response['results']['pair_code'])) {
                     $pairingCode = $response['results']['pair_code'];
                 } elseif (isset($response['results']['pairing_code'])) {
@@ -161,11 +413,6 @@ class WhatsAppAPI
                     $pairingCode = $response['results']['code'];
                 } elseif (isset($response['pair_code'])) {
                     $pairingCode = $response['pair_code'];
-                } elseif (isset($response['pairing_code'])) {
-                    $pairingCode = $response['pairing_code'];
-                } elseif (isset($response['code']) && strtolower($response['code']) !== 'success') {
-                    // Only use 'code' field if it's not the status "success"
-                    $pairingCode = $response['code'];
                 }
 
                 if ($pairingCode) {
@@ -176,12 +423,9 @@ class WhatsAppAPI
                     );
                 }
 
-                // If pairing code not found, return detailed error with API response
                 $errorMsg = 'لم يتم العثور على رمز الإقران في الاستجابة';
                 if (isset($response['message'])) {
                     $errorMsg = $response['message'];
-                } elseif (isset($response['error'])) {
-                    $errorMsg = $response['error'];
                 }
 
                 return array(
@@ -202,44 +446,28 @@ class WhatsAppAPI
 
     /**
      * Logout from WhatsApp
-     * Uses WebSocket proxy to avoid exposing port 8010
      * @return array
      */
     public function logout()
     {
         try {
-            // Use WebSocket proxy for logout
-            $proxyUrl = dirname($_SERVER['SCRIPT_NAME']) . '/whatsapp/ws_proxy.php';
-            $scheme = isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' ? 'https' : 'http';
-            $host = $_SERVER['HTTP_HOST'];
-            $fullUrl = $scheme . '://' . $host . $proxyUrl;
+            $deviceId = $this->getDeviceId();
+            if ($deviceId === '') {
+                return array('success' => false, 'error' => 'تعذر الوصول إلى خدمة واتساب');
+            }
 
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, $fullUrl);
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query(array(
-                'action' => 'logout',
-                'device' => $this->portNumber
-            )));
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 10);
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            //curl_close($ch);
+            $response = $this->makeRequest('POST', '/devices/' . rawurlencode($deviceId) . '/logout', array(), false, false);
 
-            if ($httpCode == 200 && $response) {
-                $result = json_decode($response, true);
-                if ($result && isset($result['success']) && $result['success']) {
-                    return array(
-                        'success' => true,
-                        'message' => 'تم تسجيل الخروج بنجاح'
-                    );
-                }
+            if ($response && isset($response['code']) && strtoupper($response['code']) === 'SUCCESS') {
+                return array(
+                    'success' => true,
+                    'message' => 'تم تسجيل الخروج بنجاح'
+                );
             }
 
             return array(
                 'success' => false,
-                'error' => 'فشل تسجيل الخروج'
+                'error' => !empty($response['message']) ? $response['message'] : 'فشل تسجيل الخروج'
             );
         } catch (Exception $e) {
             return array('success' => false, 'error' => $e->getMessage());
@@ -247,55 +475,29 @@ class WhatsAppAPI
     }
 
     /**
-     * Get user information (check if connected)
-     * Uses WebSocket proxy via fetch_devices
+     * Logged-in account (phone and name)
      * @return array
      */
     public function getUserInfo()
     {
-        try {
-            // Use WebSocket proxy to fetch devices (which includes connection status)
-            $proxyUrl = dirname($_SERVER['SCRIPT_NAME']) . '/whatsapp/ws_proxy.php?action=fetch_devices';
-            $scheme = isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' ? 'https' : 'http';
-            $host = $_SERVER['HTTP_HOST'];
-            $fullUrl = $scheme . '://' . $host . $proxyUrl;
+        $status = $this->getDeviceStatus();
 
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, $fullUrl);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 10);
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            //curl_close($ch);
-
-            if ($httpCode == 200 && $response) {
-                $result = json_decode($response, true);
-                if ($result && isset($result['success']) && $result['success']) {
-                    $data = isset($result['data']['result']) ? $result['data']['result'] : array();
-
-                    // Check if any device is connected
-                    if (!empty($data) && is_array($data)) {
-                        $device = $data[0]; // Get first device
-                        return array(
-                            'success' => true,
-                            'data' => array(
-                                'phone' => isset($device['device']) ? $device['device'] : '',
-                                'name' => isset($device['name']) ? $device['name'] : '',
-                                'pushname' => isset($device['pushname']) ? $device['pushname'] : '',
-                            )
-                        );
-                    }
-                }
-            }
-
-            // Not connected or no data
+        if ($status['success'] && $status['is_logged_in']) {
             return array(
-                'success' => false,
-                'error' => 'الحساب غير متصل'
+                'success' => true,
+                'data' => array(
+                    'phone' => $status['phone'] !== '' ? $status['phone'] : $status['jid'],
+                    'name' => $status['name'],
+                    'pushname' => $status['name'],
+                    'device_id' => $status['device_id']
+                )
             );
-        } catch (Exception $e) {
-            return array('success' => false, 'error' => $e->getMessage());
         }
+
+        return array(
+            'success' => false,
+            'error' => $status['success'] ? 'الحساب غير متصل' : $status['error']
+        );
     }
 
     /**
@@ -311,20 +513,16 @@ class WhatsAppAPI
         global $db;
 
         try {
-            // Clean phone number (remove non-numeric)
             $phone = preg_replace('/[^0-9]/', '', $recipient);
 
-            // Remove leading zero
             if (substr($phone, 0, 1) == '0') {
                 $phone = substr($phone, 1);
             }
 
-            // Extract options
             $priority = isset($options['priority']) ? (int)$options['priority'] : 5;
             $scheduledTime = isset($options['scheduled_time']) ? $options['scheduled_time'] : null;
             $recipientName = isset($options['recipient_name']) ? $options['recipient_name'] : null;
 
-            // Insert into queue
             $query = "INSERT INTO whatsapp_queue
                       (recipient, recipient_name, message_text, scheduled_time, status, priority, created_at)
                       VALUES (?, ?, ?, ?, 'pending', ?, NOW())";
@@ -346,7 +544,6 @@ class WhatsAppAPI
             $queueId = mysqli_insert_id($db);
             mysqli_stmt_close($stmt);
 
-            // Log
             wa_log_activity('message_queued', sprintf(
                 'رسالة مضافة للطابور - المستلم: %s',
                 wa_format_phone_display($phone)
@@ -365,31 +562,25 @@ class WhatsAppAPI
     }
 
     /**
-     * Send text message directly via HTTP (used ONLY by queue processor)
+     * Send text message directly (used ONLY by the queue processor and the queue page)
      * WARNING: DO NOT call this from application code - use sendMessage() instead
-     * @param string $recipient Recipient phone number
-     * @param string $message Message text
-     * @return array
+     * @return array success, message_id; not_ready = true when the device is disconnected or starting
      */
     public function sendMessageDirect($recipient, $message)
     {
         try {
-            $phone = $this->formatPhoneNumber($recipient);
-
             $data = array(
-                'phone' => $phone,
+                'phone' => $this->formatPhoneNumber($recipient),
                 'message' => $message,
                 'is_forwarded' => false
             );
 
-            $response = $this->makeRequest('POST', "/send/message", $data);
+            $response = $this->makeRequest('POST', '/send/message', $data);
 
-            // Check response based on actual API structure
-            if ($response && (isset($response['code']) && strtolower($response['code']) == "success")) {
+            if ($this->isSuccess($response)) {
                 return array(
                     'success' => true,
-                    'message_id' => isset($response['message']) ? $response['message'] : null,
-                    'data' => isset($response['message']) ? $response['message'] : $response,
+                    'message_id' => isset($response['results']['message_id']) ? $response['results']['message_id'] : null,
                     'message' => 'تم الإرسال بنجاح'
                 );
             }
@@ -399,7 +590,7 @@ class WhatsAppAPI
                 'error' => isset($response['message']) ? $response['message'] : 'فشل الإرسال'
             );
         } catch (Exception $e) {
-            return array('success' => false, 'error' => $e->getMessage());
+            return $this->sendFailure($e);
         }
     }
 
@@ -417,26 +608,22 @@ class WhatsAppAPI
         global $db;
 
         try {
-            // Clean phone number (remove non-numeric)
             $phone = preg_replace('/[^0-9]/', '', $recipient);
 
-            // Remove leading zero
             if (substr($phone, 0, 1) == '0') {
                 $phone = substr($phone, 1);
             }
 
             if (!file_exists($filePath)) {
-                return array('success' => false, 'error' => 'الملف غير موجود: ' . $filePath);
+                return array('success' => false, 'error' => 'الملف غير موجود: ' . basename($filePath));
             }
 
-            // Extract options
             $priority = isset($options['priority']) ? (int)$options['priority'] : 5;
             $scheduledTime = isset($options['scheduled_time']) ? $options['scheduled_time'] : null;
             $recipientName = isset($options['recipient_name']) ? $options['recipient_name'] : null;
 
-            // Detect file type
             $extension = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
-            $attachmentType = 'document'; // default
+            $attachmentType = 'document';
             if (in_array($extension, array('jpg', 'jpeg', 'png', 'gif', 'webp'))) {
                 $attachmentType = 'image';
             } elseif (in_array($extension, array('mp4', 'avi', 'mov', 'mkv'))) {
@@ -445,7 +632,6 @@ class WhatsAppAPI
                 $attachmentType = 'audio';
             }
 
-            // Insert into queue
             $query = "INSERT INTO whatsapp_queue
                       (recipient, recipient_name, message_text, attachment_path, attachment_type,
                        scheduled_time, status, priority, created_at)
@@ -468,7 +654,6 @@ class WhatsAppAPI
             $queueId = mysqli_insert_id($db);
             mysqli_stmt_close($stmt);
 
-            // Log
             wa_log_activity('message_queued', sprintf(
                 'ملف مضاف للطابور - المستلم: %s',
                 wa_format_phone_display($phone)
@@ -487,39 +672,30 @@ class WhatsAppAPI
     }
 
     /**
-     * Send file directly via HTTP (used ONLY by queue processor)
+     * Send file directly (used ONLY by the queue processor and the queue page)
      * WARNING: DO NOT call this from application code - use sendFile() instead
-     * @param string $recipient Recipient phone number
-     * @param string $filePath Path to file
-     * @param string $caption File caption
-     * @param bool $isForwarded Is forwarded message
-     * @return array
+     * @return array success, message_id; not_ready = true when the device is disconnected or starting
      */
     public function sendFileDirect($recipient, $filePath, $caption = '', $isForwarded = false)
     {
         try {
-            $phone = $this->formatPhoneNumber($recipient);
-
             if (!file_exists($filePath)) {
-                return array('success' => false, 'error' => 'الملف غير موجود: ' . $filePath);
+                return array('success' => false, 'error' => 'الملف غير موجود: ' . basename($filePath));
             }
 
-            // Prepare multipart form data
             $data = array(
-                'phone' => $phone,
+                'phone' => $this->formatPhoneNumber($recipient),
                 'caption' => $caption,
                 'is_forwarded' => $isForwarded ? 'true' : 'false',
                 'file' => new CURLFile($filePath)
             );
 
-            $response = $this->makeRequest('POST', "/send/file", $data, true);
+            $response = $this->makeRequest('POST', '/send/file', $data, true);
 
-            // Check response based on actual API structure
-            if ($response && (isset($response['code']) && strtolower($response['code']) == "success")) {
+            if ($this->isSuccess($response)) {
                 return array(
                     'success' => true,
-                    'message_id' => isset($response['message']) ? $response['message'] : null,
-                    'data' => isset($response['message']) ? $response['message'] : $response,
+                    'message_id' => isset($response['results']['message_id']) ? $response['results']['message_id'] : null,
                     'message' => 'تم إرسال الملف بنجاح'
                 );
             }
@@ -529,40 +705,20 @@ class WhatsAppAPI
                 'error' => isset($response['message']) ? $response['message'] : 'فشل إرسال الملف'
             );
         } catch (Exception $e) {
-            return array('success' => false, 'error' => $e->getMessage());
+            return $this->sendFailure($e);
         }
     }
 
-    /**
-     * Send image
-     * @param string $recipient Recipient phone number
-     * @param string $imagePath Path to image file
-     * @param string $caption Image caption
-     * @return array
-     */
     public function sendImage($recipient, $imagePath, $caption = '')
     {
         return $this->sendFile($recipient, $imagePath, $caption);
     }
 
-    /**
-     * Send video
-     * @param string $recipient Recipient phone number
-     * @param string $videoPath Path to video file
-     * @param string $caption Video caption
-     * @return array
-     */
     public function sendVideo($recipient, $videoPath, $caption = '')
     {
         return $this->sendFile($recipient, $videoPath, $caption);
     }
 
-    /**
-     * Send audio
-     * @param string $recipient Recipient phone number
-     * @param string $audioPath Path to audio file
-     * @return array
-     */
     public function sendAudio($recipient, $audioPath)
     {
         return $this->sendFile($recipient, $audioPath, '');
@@ -570,29 +726,22 @@ class WhatsAppAPI
 
     /**
      * Send contact
-     * @param string $recipient Recipient phone number
-     * @param string $contactPhone Contact phone number
-     * @param string $contactName Contact name
-     * @return array
      */
     public function sendContact($recipient, $contactPhone, $contactName)
     {
         try {
-            $phone = $this->formatPhoneNumber($recipient);
-            $contact = $this->formatPhoneNumber($contactPhone);
-
             $data = array(
-                'phone' => $phone,
-                'contact_phone' => $contact,
+                'phone' => $this->formatPhoneNumber($recipient),
+                'contact_phone' => $this->formatPhoneNumber($contactPhone),
                 'contact_name' => $contactName
             );
 
-            $response = $this->makeRequest('POST', "/send/contact", $data);
+            $response = $this->makeRequest('POST', '/send/contact', $data);
 
-            if ($response && (isset($response['message_id']) || isset($response['success']))) {
+            if ($this->isSuccess($response)) {
                 return array(
                     'success' => true,
-                    'message_id' => isset($response['message_id']) ? $response['message_id'] : null,
+                    'message_id' => isset($response['results']['message_id']) ? $response['results']['message_id'] : null,
                     'message' => 'تم إرسال جهة الاتصال بنجاح'
                 );
             }
@@ -602,34 +751,28 @@ class WhatsAppAPI
                 'error' => isset($response['message']) ? $response['message'] : 'فشل إرسال جهة الاتصال'
             );
         } catch (Exception $e) {
-            return array('success' => false, 'error' => $e->getMessage());
+            return $this->sendFailure($e);
         }
     }
 
     /**
      * Send location
-     * @param string $recipient Recipient phone number
-     * @param float $latitude Latitude
-     * @param float $longitude Longitude
-     * @return array
      */
     public function sendLocation($recipient, $latitude, $longitude)
     {
         try {
-            $phone = $this->formatPhoneNumber($recipient);
-
             $data = array(
-                'phone' => $phone,
-                'latitude' => $latitude,
-                'longitude' => $longitude
+                'phone' => $this->formatPhoneNumber($recipient),
+                'latitude' => (string)$latitude,
+                'longitude' => (string)$longitude
             );
 
-            $response = $this->makeRequest('POST', "/send/location", $data);
+            $response = $this->makeRequest('POST', '/send/location', $data);
 
-            if ($response && (isset($response['message_id']) || isset($response['success']))) {
+            if ($this->isSuccess($response)) {
                 return array(
                     'success' => true,
-                    'message_id' => isset($response['message_id']) ? $response['message_id'] : null,
+                    'message_id' => isset($response['results']['message_id']) ? $response['results']['message_id'] : null,
                     'message' => 'تم إرسال الموقع بنجاح'
                 );
             }
@@ -639,220 +782,155 @@ class WhatsAppAPI
                 'error' => isset($response['message']) ? $response['message'] : 'فشل إرسال الموقع'
             );
         } catch (Exception $e) {
-            return array('success' => false, 'error' => $e->getMessage());
+            return $this->sendFailure($e);
         }
     }
 
+    private function isSuccess($response)
+    {
+        return is_array($response) && isset($response['code']) && strtoupper((string)$response['code']) === 'SUCCESS';
+    }
+
     /**
-     * Clean phone number (remove non-numeric)
-     * @param string $phone Phone number
-     * @return string
+     * The message should wait, not count as a failed attempt, when:
+     * - HTTP 409 DEVICE_NOT_READY: the account is disconnected or still connecting;
+     * - no HTTP answer: the service is stopped (for example during an update).
      */
+    private function sendFailure(Exception $e)
+    {
+        if ($this->lastHttpCode == 409) {
+            return array(
+                'success' => false,
+                'not_ready' => true,
+                'error' => 'حساب واتساب غير متصل أو ما زال يتصل'
+            );
+        }
+
+        if ($this->lastHttpCode == 0) {
+            return array(
+                'success' => false,
+                'not_ready' => true,
+                'error' => 'خدمة واتساب لا تعمل حالياً'
+            );
+        }
+
+        return array('success' => false, 'error' => $e->getMessage());
+    }
+
     private function cleanPhoneNumber($phone)
     {
         return preg_replace('/[^0-9]/', '', $phone);
     }
 
     /**
-     * Format phone number to WhatsApp format
-     * @param string $phone Phone number
+     * Format phone number to WhatsApp format (Saudi numbers without country code get 966)
      * @return string Phone number with @s.whatsapp.net
      */
     private function formatPhoneNumber($phone)
     {
-        // Remove all non-numeric characters
         $phone = preg_replace('/[^0-9]/', '', $phone);
 
-        // If starts with 0, remove it and add country code
         if (substr($phone, 0, 1) == '0') {
             $phone = '966' . substr($phone, 1);
         }
 
-        // If doesn't start with country code, add it (Saudi Arabia)
-        if (substr($phone, 0, 3) != '966' && substr($phone, 0, 1) != '+') {
+        if (substr($phone, 0, 3) != '966') {
             $phone = '966' . $phone;
         }
 
-        // Remove + if exists
-        $phone = str_replace('+', '', $phone);
-
-        // Add WhatsApp suffix
         return $phone . '@s.whatsapp.net';
     }
 
     /**
-     * Make HTTP request to WhatsApp service
-     * @param string $method HTTP method (GET, POST)
-     * @param string $endpoint API endpoint
+     * Make HTTP request to the WhatsApp service
+     * @param string $method GET or POST
+     * @param string $endpoint Path, e.g. '/send/message'
      * @param array $data Request data
-     * @param bool $isMultipart Is multipart form data
-     * @return array|null
+     * @param bool $isMultipart Send as multipart form data (file uploads)
+     * @param bool $withDevice Send X-Device-Id (device-scoped routes)
+     * @return array|null Decoded JSON
+     * @throws Exception On connection errors and HTTP >= 400 (see getLastHttpCode())
      */
-    private function makeRequest($method, $endpoint, $data = array(), $isMultipart = false)
+    private function makeRequest($method, $endpoint, $data = array(), $isMultipart = false, $withDevice = true)
     {
-        // Check if using proxy mode
-        if ($this->serviceUrl === 'PROXY') {
-            return $this->makeProxyRequest($method, $endpoint, $data, $isMultipart);
+        $headers = array('Accept: application/json');
+
+        if ($withDevice) {
+            $deviceId = $this->getDeviceId();
+            if ($deviceId !== '') {
+                $headers[] = 'X-Device-Id: ' . $deviceId;
+            }
         }
 
-        // Direct connection mode
-        $url = $this->serviceUrl . $endpoint;
-
-        $ch = curl_init();
-
-        curl_setopt($ch, CURLOPT_URL, $url);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeout);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-
-        // Add authorization header if password is set
-        $headers = array();
         if (!empty($this->password)) {
             $headers[] = 'Authorization: ' . $this->getAuthHeader();
         }
+
+        $ch = curl_init();
+        curl_setopt($ch, CURLOPT_URL, $this->serviceUrl . $endpoint);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+        curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeout);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
 
         if ($method == 'POST') {
             curl_setopt($ch, CURLOPT_POST, true);
 
             if ($isMultipart) {
-                // For file uploads, let cURL set the content-type automatically
                 curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
             } else {
-                // For JSON data
-                curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data));
+                curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data ? $data : new stdClass(), JSON_UNESCAPED_UNICODE));
                 $headers[] = 'Content-Type: application/json';
             }
+        } elseif ($method != 'GET') {
+            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
         }
 
-        if (!empty($headers)) {
-            curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        }
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
 
         $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $this->lastHttpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
-        //curl_close($ch);
-
-        if ($error) {
+        if ($response === false || $error) {
+            $this->lastHttpCode = 0;
             $this->lastError = $error;
-            throw new Exception('خطأ في الاتصال: ' . $error);
-        }
-
-        if ($httpCode >= 400) {
-            $this->lastError = 'HTTP Error: ' . $httpCode;
-            $errorBody = $response ? $response : 'لا توجد تفاصيل';
-            throw new Exception('خطأ في الخادم (' . $httpCode . '): ' . $errorBody);
+            throw new Exception('خطأ في الاتصال بخدمة واتساب: ' . $error);
         }
 
         $this->lastResponse = json_decode($response, true);
+
+        if ($this->lastHttpCode >= 400) {
+            $detail = is_array($this->lastResponse) && !empty($this->lastResponse['message'])
+                ? $this->lastResponse['message']
+                : mb_substr(trim(strip_tags((string)$response)), 0, 200);
+            $this->lastError = 'HTTP ' . $this->lastHttpCode . ': ' . $detail;
+            throw new Exception('خطأ من خدمة واتساب (' . $this->lastHttpCode . '): ' . $detail);
+        }
+
         return $this->lastResponse;
     }
 
-    /**
-     * Make request via application proxy
-     * @param string $method HTTP method
-     * @param string $endpoint API endpoint
-     * @param array $data Request data
-     * @param bool $isMultipart Is multipart form data
-     * @return array|null
-     */
-    private function makeProxyRequest($method, $endpoint, $data = array(), $isMultipart = false)
-    {
-        // Determine proxy URL (relative to current script)
-        $proxyUrl = dirname($_SERVER['SCRIPT_NAME']) . '/whatsapp/api_proxy.php';
-
-        // Build full URL
-        $scheme = isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' ? 'https' : 'http';
-        $host = $_SERVER['HTTP_HOST'];
-        $fullProxyUrl = $scheme . '://' . $host . $proxyUrl;
-
-        // Encode endpoint
-        $encodedEndpoint = urlencode($endpoint);
-        $url = $fullProxyUrl . '?endpoint=' . $encodedEndpoint;
-
-        $ch = curl_init();
-
-        curl_setopt($ch, CURLOPT_URL, $url);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeout);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
-
-        // Add authorization header if password is set
-        $headers = array();
-        if (!empty($this->password)) {
-            $headers[] = 'Authorization: ' . $this->getAuthHeader();
-        }
-
-        if ($method == 'POST' || $method == 'PUT') {
-            if ($isMultipart) {
-                // For file uploads
-                curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
-            } else {
-                // For JSON data
-                curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data));
-                $headers[] = 'Content-Type: application/json';
-            }
-        }
-
-        if (!empty($headers)) {
-            curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        }
-
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        //curl_close($ch);
-
-        if ($error) {
-            $this->lastError = $error;
-            throw new Exception('خطأ في الاتصال بالبروكسي: ' . $error);
-        }
-
-        if ($httpCode >= 400) {
-            $this->lastError = 'HTTP Error: ' . $httpCode;
-            $errorBody = $response ? $response : 'لا توجد تفاصيل';
-            throw new Exception('خطأ في البروكسي (' . $httpCode . '): ' . $errorBody);
-        }
-
-        $this->lastResponse = json_decode($response, true);
-        return $this->lastResponse;
-    }
-
-    /**
-     * Get last error message
-     * @return string
-     */
     public function getLastError()
     {
         return $this->lastError;
     }
 
-    /**
-     * Get last API response
-     * @return array|null
-     */
     public function getLastResponse()
     {
         return $this->lastResponse;
     }
 
-    /**
-     * Set port number
-     * @param string $portNumber Port number
-     */
+    public function getLastHttpCode()
+    {
+        return $this->lastHttpCode;
+    }
+
     public function setPortNumber($portNumber)
     {
         $this->portNumber = $portNumber;
     }
 
-    /**
-     * Set credentials
-     * @param string $companyId Company ID
-     * @param string $password Password
-     */
     public function setCredentials($companyId, $password)
     {
         $this->companyId = $companyId;
@@ -869,10 +947,9 @@ class WhatsAppAPI
         global $db;
 
         try {
-            // Fetch contacts from WhatsApp API
-            $response = $this->makeRequest('GET', "/user/my/contacts");
+            $response = $this->makeRequest('GET', '/user/my/contacts');
 
-            if (!$response || !isset($response['code']) || strtolower($response['code']) != 'success') {
+            if (!$this->isSuccess($response)) {
                 return array(
                     'success' => false,
                     'error' => 'فشل جلب جهات الاتصال من واتساب',
@@ -880,7 +957,7 @@ class WhatsAppAPI
                 );
             }
 
-            // Check if we have contacts data
+            // v8 and v10: results.data
             if (!isset($response['results']['data']) || !is_array($response['results']['data'])) {
                 return array(
                     'success' => false,
@@ -898,39 +975,30 @@ class WhatsAppAPI
 
             $errors = array();
 
-            // Process each contact
             foreach ($contacts as $contact) {
-                // Extract JID and name
                 $jid = isset($contact['jid']) ? $contact['jid'] : '';
                 $name = isset($contact['name']) ? trim($contact['name']) : '';
 
-                // Skip if no JID
                 if (empty($jid)) {
                     $stats['skipped']++;
                     continue;
                 }
 
-                // Extract phone number from JID (remove @s.whatsapp.net)
                 $phone = str_replace('@s.whatsapp.net', '', $jid);
-
-                // Clean phone number: remove spaces and special characters
                 $phone = preg_replace('/[^0-9]/', '', $phone);
 
-                // Convert from international format (966...) to local format (05...)
+                // International (966...) to local (05...)
                 if (substr($phone, 0, 3) == '966') {
                     $phone = '0' . substr($phone, 3);
                 } elseif (substr($phone, 0, 1) != '0') {
-                    // If doesn't start with 966 or 0, add 0
                     $phone = '0' . $phone;
                 }
 
-                // Skip if phone is invalid (less than 10 digits for Saudi numbers)
                 if (strlen($phone) < 10) {
                     $stats['skipped']++;
                     continue;
                 }
 
-                // Check if contact already exists in masder table
                 $checkStmt = $db->prepare("SELECT masderid FROM masder WHERE masderphone = ? LIMIT 1");
                 if (!$checkStmt) {
                     $errors[] = 'فشل التحقق من جهة الاتصال: ' . $phone;
@@ -943,14 +1011,12 @@ class WhatsAppAPI
                 $checkResult = $checkStmt->get_result();
 
                 if ($checkResult->num_rows > 0) {
-                    // Contact already exists
                     $stats['skipped']++;
                     $checkStmt->close();
                     continue;
                 }
                 $checkStmt->close();
 
-                // Insert new contact
                 $insertStmt = $db->prepare("
                     INSERT INTO masder
                     (masdername, masderphone, masdertel, masderfax, masderemail, masderaddress,
@@ -964,7 +1030,6 @@ class WhatsAppAPI
                     continue;
                 }
 
-                // Use name if available, otherwise use phone number
                 $contactName = !empty($name) ? $name : $phone;
 
                 $insertStmt->bind_param("ss", $contactName, $phone);
@@ -979,7 +1044,6 @@ class WhatsAppAPI
                 $insertStmt->close();
             }
 
-            // Log activity
             wa_log_activity('contacts_synced', sprintf(
                 'تمت مزامنة جهات الاتصال - الإجمالي: %d، المضاف: %d، المتخطى: %d، الأخطاء: %d',
                 $stats['total'],

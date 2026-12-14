@@ -1,0 +1,588 @@
+<?php
+$pageTitle = 'إرسال مجمع';
+$sc_title = 'إرسال رسائل مجمعة';
+$sc_id = "81";
+include_once "../../nocash.hnt";
+
+$canscroll = 0;
+if (isset($edit3kod) && $edit3kod) {
+    $canscroll = 0;
+}
+$showdhmltazkeer = 0;
+include_once "../../header.hnt";
+
+require_once('../include/whatsapp_init.hnt');
+wa_csrf_protect_page();
+
+$message = '';
+$messageType = '';
+
+// Handle form submission
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['action']) && $_POST['action'] == 'send_bulk') {
+    $messageText = isset($_POST['message_text']) ? trim($_POST['message_text']) : '';
+    $selectedContacts = isset($_POST['selected_contacts']) ? $_POST['selected_contacts'] : array();
+    $priority = isset($_POST['priority']) ? intval($_POST['priority']) : 5;
+    $skipNightTime = isset($_POST['skip_night_time']) ? true : false;
+    $includeContactName = isset($_POST['include_contact_name']) ? true : false;
+    
+    // Validate
+    if (empty($messageText)) {
+        $message = 'يرجى إدخال نص الرسالة';
+        $messageType = 'danger';
+    } elseif (empty($selectedContacts)) {
+        $message = 'يرجى اختيار جهات اتصال على الأقل';
+        $messageType = 'danger';
+    } else {
+        // Handle file upload
+        $attachmentPath = null;
+        $attachmentType = null;
+        $attachmentSize = null;
+
+        if (isset($_FILES['attachment']) && $_FILES['attachment']['error'] == 0) {
+            $file = $_FILES['attachment'];
+            $fileName = basename($file['name']);
+            $fileSize = $file['size'];
+            $fileExt = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+
+            if (!wa_allowed_attachment_ext($fileExt)) {
+                $message = 'نوع الملف غير مسموح. الأنواع المسموحة: الصور والفيديو والصوت وملفات PDF وOffice';
+                $messageType = 'danger';
+            } elseif ($fileSize > WA_MAX_FILE_SIZE) {
+                $message = 'حجم الملف يتجاوز الحد المسموح (' . wa_format_file_size(WA_MAX_FILE_SIZE) . ')';
+                $messageType = 'danger';
+            } else {
+                // Determine attachment type
+                $imageExts = array('jpg', 'jpeg', 'png', 'gif', 'webp');
+                $videoExts = array('mp4', 'avi', 'mov', 'mkv');
+                $audioExts = array('mp3', 'wav', 'ogg', 'm4a');
+
+                if (in_array($fileExt, $imageExts)) {
+                    $attachmentType = 'image';
+                } elseif (in_array($fileExt, $videoExts)) {
+                    $attachmentType = 'video';
+                } elseif (in_array($fileExt, $audioExts)) {
+                    $attachmentType = 'audio';
+                } else {
+                    $attachmentType = 'document';
+                }
+
+                // Save file
+                $newFileName = time() . '_' . wa_generate_random_string(8) . '.' . $fileExt;
+                $attachmentPath = WA_UPLOAD_DIR . $newFileName;
+
+                if (!move_uploaded_file($file['tmp_name'], $attachmentPath)) {
+                    $message = 'فشل رفع الملف';
+                    $messageType = 'danger';
+                    $attachmentPath = null;
+                } else {
+                    $attachmentSize = $fileSize;
+                }
+            }
+        }
+
+        if ($messageType != 'danger') {
+            // Calculate scheduled times with 5 second delay between messages
+            $currentTime = new DateTime();
+            
+            // If skip night time is enabled, start from 7 AM if current time is before 7 AM or after 10 PM
+            if ($skipNightTime) {
+                $hour = (int)$currentTime->format('H');
+                if ($hour < 7 || $hour >= 22) {
+                    // Set to 7 AM today or tomorrow
+                    if ($hour >= 22) {
+                        $currentTime->modify('+1 day');
+                    }
+                    $currentTime->setTime(7, 0, 0);
+                }
+            }
+            
+            $successCount = 0;
+            $errorCount = 0;
+            
+            foreach ($selectedContacts as $contactId) {
+                // Get contact details
+                $stmt = $db->prepare("SELECT masdername, masderphone FROM masder WHERE masderid = ?");
+                $stmt->bind_param("i", $contactId);
+                $stmt->execute();
+                $result = $stmt->get_result();
+                
+                if ($contact = $result->fetch_assoc()) {
+                    $phone = $contact['masderphone'];
+                    $name = $contact['masdername'];
+                    
+                    // Prepare message text with contact name variable
+                    $finalMessageText = $messageText;
+                    if ($includeContactName && !empty($name)) {
+                        $finalMessageText = str_replace('{name}', $name, $finalMessageText);
+                        $finalMessageText = str_replace('{الاسم}', $name, $finalMessageText);
+                    }
+                    
+                    // If skip night time is enabled, check if we need to skip to next day
+                    if ($skipNightTime) {
+                        $hour = (int)$currentTime->format('H');
+                        if ($hour >= 22) {
+                            // Skip to 7 AM next day
+                            $currentTime->modify('+1 day');
+                            $currentTime->setTime(7, 0, 0);
+                        }
+                    }
+                    
+                    // Add to queue
+                    $queueData = array(
+                        'recipient' => $phone,
+                        'recipient_name' => $name,
+                        'message_text' => $finalMessageText,
+                        'attachment_path' => $attachmentPath,
+                        'attachment_type' => $attachmentType,
+                        'attachment_size' => $attachmentSize,
+                        'scheduled_time' => $currentTime->format('Y-m-d H:i:s'),
+                        'priority' => $priority,
+                        'metadata' => json_encode(array('bulk_send' => true, 'skip_night' => $skipNightTime)),
+                        'status' => 'pending'
+                    );
+                    
+                    if (wa_add_to_queue($queueData)) {
+                        $successCount++;
+                        // Add 5 seconds delay for next message
+                        $currentTime->modify('+5 seconds');
+                    } else {
+                        $errorCount++;
+                    }
+                }
+                $stmt->close();
+            }
+            
+            if ($successCount > 0) {
+                $message = sprintf('تم إضافة %d رسالة إلى قائمة الانتظار بنجاح', $successCount);
+                if ($errorCount > 0) {
+                    $message .= sprintf(' (فشل %d)', $errorCount);
+                }
+                $messageType = 'success';
+                wa_log_activity('bulk_send', sprintf('إرسال مجمع لـ %d جهة اتصال', $successCount));
+            } else {
+                $message = 'فشل إضافة الرسائل إلى قائمة الانتظار';
+                $messageType = 'danger';
+            }
+        }
+    }
+}
+
+// Get filter parameters
+$filterName = isset($_GET['filter_name']) ? trim($_GET['filter_name']) : '';
+$filterMtype = isset($_GET['filter_mtype']) ? trim($_GET['filter_mtype']) : '';
+$filterSearch = isset($_GET['filter_search']) ? trim($_GET['filter_search']) : '';
+
+// Build query for contacts
+$query = "SELECT masderid, masdername, masderphone, mtype FROM masder WHERE 1=1";
+$params = array();
+$types = "";
+
+if (!empty($filterName)) {
+    $query .= " AND masdername LIKE ?";
+    $params[] = '%' . $filterName . '%';
+    $types .= "s";
+}
+
+if (!empty($filterMtype)) {
+    $query .= " AND mtype = ?";
+    $params[] = $filterMtype;
+    $types .= "s";
+}
+
+if (!empty($filterSearch)) {
+    $query .= " AND (masdername LIKE ? OR masderphone LIKE ?)";
+    $params[] = '%' . $filterSearch . '%';
+    $params[] = '%' . $filterSearch . '%';
+    $types .= "ss";
+}
+
+$query .= " ORDER BY masdername";
+
+$stmt = $db->prepare($query);
+if (!empty($params)) {
+    $stmt->bind_param($types, ...$params);
+}
+$stmt->execute();
+$result = $stmt->get_result();
+
+$contacts = array();
+while ($row = $result->fetch_assoc()) {
+    $contacts[] = $row;
+}
+
+// Get unique mtypes for filter
+$mtypes = array();
+$mtypeResult = $db->query("SELECT DISTINCT mtype FROM masder WHERE mtype != '' ORDER BY mtype");
+while ($row = $mtypeResult->fetch_assoc()) {
+    $mtypes[] = $row['mtype'];
+}
+
+// Get templates
+$templates = wa_get_templates();
+?>
+
+<div class="container-fluid mt-4">
+    <!-- Header -->
+    <div class="row mb-4">
+        <div class="col">
+            <h2><i class="fas fa-paper-plane"></i> <?php echo $pageTitle; ?></h2>
+            <p class="text-muted">إرسال رسائل واتساب مجمعة لعدة جهات اتصال</p>
+            <nav aria-label="breadcrumb">
+                <ol class="breadcrumb">
+                    <li class="breadcrumb-item"><a href="index.hnt">الرئيسية</a></li>
+                    <li class="breadcrumb-item active">إرسال مجمع</li>
+                </ol>
+            </nav>
+        </div>
+    </div>
+
+    <!-- Alert Messages -->
+    <?php if ($message): ?>
+        <div class="alert alert-<?php echo $messageType; ?> alert-dismissible fade show" role="alert">
+            <?php echo $message; ?>
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+    <?php endif; ?>
+
+    <form method="POST" enctype="multipart/form-data" id="bulkSendForm">
+        <input type="hidden" name="action" value="send_bulk">
+        
+        <div class="row">
+            <!-- Left Column - Contact Selection -->
+            <div class="col-md-5">
+                <div class="card shadow mb-4">
+                    <div class="card-header bg-primary text-white">
+                        <i class="fas fa-users"></i> اختيار جهات الاتصال
+                        <span class="badge bg-light text-dark float-end" id="selectedCount">0 محدد</span>
+                    </div>
+                    <div class="card-body">
+                        <!-- Filters -->
+                        <div class="card mb-3">
+                            <div class="card-header">
+                                <i class="fas fa-filter"></i> تصفية جهات الاتصال
+                            </div>
+                            <div class="card-body">
+                                <form method="GET" id="filterForm">
+                                    <div class="mb-2">
+                                        <label class="form-label small">البحث بالاسم</label>
+                                        <input type="text" name="filter_name" class="form-control form-control-sm" 
+                                               value="<?php echo htmlspecialchars($filterName); ?>" 
+                                               placeholder="ابحث عن اسم يحتوي على...">
+                                    </div>
+                                    <div class="mb-2">
+                                        <label class="form-label small">الفئة</label>
+                                        <select name="filter_mtype" class="form-select form-select-sm">
+                                            <option value="">-- جميع الفئات --</option>
+                                            <?php foreach ($mtypes as $mtype): ?>
+                                                <option value="<?php echo htmlspecialchars($mtype); ?>" 
+                                                        <?php echo $filterMtype == $mtype ? 'selected' : ''; ?>>
+                                                    <?php echo htmlspecialchars($mtype); ?>
+                                                </option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
+                                    <div class="mb-2">
+                                        <label class="form-label small">بحث عام</label>
+                                        <input type="text" name="filter_search" class="form-control form-control-sm" 
+                                               value="<?php echo htmlspecialchars($filterSearch); ?>" 
+                                               placeholder="ابحث في الاسم أو الهاتف...">
+                                    </div>
+                                    <div class="d-grid gap-2">
+                                        <button type="button" class="btn btn-sm btn-primary" id="applyFilterBtn">
+                                            <i class="fas fa-search"></i> تطبيق التصفية
+                                        </button>
+                                        <a href="bulk_send.hnt" class="btn btn-sm btn-secondary">
+                                            <i class="fas fa-times"></i> إلغاء التصفية
+                                        </a>
+                                    </div>
+                                </form>
+                            </div>
+                        </div>
+
+                        <!-- Contact List -->
+                        <div class="mb-3">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="selectAll">
+                                <label class="form-check-label fw-bold" for="selectAll">
+                                    تحديد الكل (<?php echo count($contacts); ?> جهة اتصال)
+                                </label>
+                            </div>
+                        </div>
+
+                        <div style="max-height: 500px; overflow-y: auto; border: 1px solid #ddd; border-radius: 5px; padding: 10px;">
+                            <?php if (empty($contacts)): ?>
+                                <div class="alert alert-info text-center">
+                                    <i class="fas fa-info-circle"></i> لا توجد جهات اتصال
+                                </div>
+                            <?php else: ?>
+                                <?php foreach ($contacts as $contact): ?>
+                                    <div class="form-check mb-2 p-2 border-bottom">
+                                        <input class="form-check-input contact-checkbox" type="checkbox" 
+                                               name="selected_contacts[]" 
+                                               value="<?php echo $contact['masderid']; ?>" 
+                                               id="contact_<?php echo $contact['masderid']; ?>">
+                                        <label class="form-check-label w-100" for="contact_<?php echo $contact['masderid']; ?>">
+                                            <strong><?php echo htmlspecialchars($contact['masdername']); ?></strong>
+                                            <br>
+                                            <small class="text-muted">
+                                                <i class="fas fa-phone"></i> <?php echo htmlspecialchars($contact['masderphone']); ?>
+                                                <?php if (!empty($contact['mtype'])): ?>
+                                                    <span class="badge bg-secondary"><?php echo htmlspecialchars($contact['mtype']); ?></span>
+                                                <?php endif; ?>
+                                            </small>
+                                        </label>
+                                    </div>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right Column - Message Composition -->
+            <div class="col-md-7">
+                <div class="card shadow mb-4">
+                    <div class="card-header bg-success text-white">
+                        <i class="fas fa-edit"></i> تكوين الرسالة
+                    </div>
+                    <div class="card-body">
+                        <!-- Template Selection -->
+                        <?php if (!empty($templates)): ?>
+                            <div class="mb-3">
+                                <label class="form-label">استخدام قالب</label>
+                                <select id="templateSelect" class="form-select">
+                                    <option value="">-- اختر قالب --</option>
+                                    <?php foreach ($templates as $template): ?>
+                                        <option value="<?php echo htmlspecialchars($template['template_content']); ?>">
+                                            <?php echo htmlspecialchars($template['template_name']); ?>
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                        <?php endif; ?>
+
+                        <!-- Message Text -->
+                        <div class="mb-3">
+                            <label class="form-label">نص الرسالة <span class="text-danger">*</span></label>
+                            <textarea name="message_text" id="messageText" class="form-control" rows="6" 
+                                      required placeholder="اكتب رسالتك هنا...&#10;&#10;يمكنك استخدام {name} أو {الاسم} لإدراج اسم جهة الاتصال"></textarea>
+                            <small class="text-muted">
+                                عدد الأحرف: <span id="charCount">0</span>
+                                <br>
+                                <i class="fas fa-info-circle"></i> استخدم <code>{name}</code> أو <code>{الاسم}</code> لإدراج اسم جهة الاتصال تلقائياً
+                            </small>
+                        </div>
+
+                        <!-- Attachment -->
+                        <div class="mb-3">
+                            <label class="form-label">مرفق (اختياري)</label>
+                            <input type="file" name="attachment" class="form-control" id="attachment">
+                            <small class="text-muted">
+                                الحد الأقصى: <?php echo wa_format_file_size(WA_MAX_FILE_SIZE); ?> - 
+                                المسموح: صور، فيديو، مستندات، صوت
+                            </small>
+                        </div>
+
+                        <!-- Options -->
+                        <div class="card mb-3">
+                            <div class="card-header">
+                                <i class="fas fa-cog"></i> خيارات الإرسال
+                            </div>
+                            <div class="card-body">
+                                <div class="form-check form-switch mb-2">
+                                    <input class="form-check-input" type="checkbox" id="includeContactName" 
+                                           name="include_contact_name" checked>
+                                    <label class="form-check-label" for="includeContactName">
+                                        تضمين اسم جهة الاتصال في الرسالة
+                                    </label>
+                                </div>
+                                
+                                <div class="form-check form-switch mb-2">
+                                    <input class="form-check-input" type="checkbox" id="skipNightTime" 
+                                           name="skip_night_time" checked>
+                                    <label class="form-check-label" for="skipNightTime">
+                                        عدم الإرسال في الليل (من 10 مساءً إلى 7 صباحاً)
+                                    </label>
+                                    <small class="text-muted d-block">
+                                        سيتم تأجيل الرسائل إلى الساعة 7 صباحاً في اليوم التالي
+                                    </small>
+                                </div>
+
+                                <div class="mb-3">
+                                    <label class="form-label">الأولوية</label>
+                                    <select name="priority" class="form-select">
+                                        <option value="1">عاجل جداً</option>
+                                        <option value="3">عاجل</option>
+                                        <option value="5" selected>عادي</option>
+                                        <option value="7">منخفض</option>
+                                        <option value="10">منخفض جداً</option>
+                                    </select>
+                                </div>
+
+                                <div class="alert alert-info mb-0">
+                                    <i class="fas fa-clock"></i>
+                                    <strong>ملاحظة:</strong> سيتم إرسال الرسائل بفاصل 5 ثوانٍ بين كل رسالة لتجنب الحظر من واتساب
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Submit Button -->
+                        <div class="d-grid gap-2">
+                            <button type="submit" class="btn btn-success btn-lg" id="submitBtn">
+                                <i class="fas fa-paper-plane"></i> إرسال الرسائل
+                            </button>
+                            <a href="index.hnt" class="btn btn-secondary">
+                                <i class="fas fa-times"></i> إلغاء
+                            </a>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Preview Card -->
+                <div class="card shadow">
+                    <div class="card-header bg-info text-white">
+                        <i class="fas fa-eye"></i> معاينة الرسالة
+                    </div>
+                    <div class="card-body">
+                        <div class="whatsapp-preview" style="background: #e5ddd5; padding: 15px; border-radius: 10px; min-height: 150px;">
+                            <div class="message-bubble" style="background: #dcf8c6; padding: 10px; border-radius: 7px; max-width: 100%; word-wrap: break-word;">
+                                <p id="previewText" style="margin: 0; white-space: pre-wrap;">اكتب رسالتك لمعاينتها هنا...</p>
+                            </div>
+                        </div>
+                        <small class="text-muted d-block mt-2">
+                            <i class="fas fa-info-circle"></i> المعاينة تستخدم "مثال للاسم" كاسم افتراضي
+                        </small>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </form>
+</div>
+
+<style>
+.contact-checkbox:checked + label {
+    background-color: #e7f3ff;
+    border-radius: 5px;
+}
+.form-check:hover {
+    background-color: #f8f9fa;
+}
+</style>
+
+<script>
+// Apply filter button
+document.getElementById('applyFilterBtn').addEventListener('click', function(e) {
+    e.preventDefault();
+    
+    // Get form data
+    const filterName = document.querySelector('input[name="filter_name"]').value;
+    const filterMtype = document.querySelector('select[name="filter_mtype"]').value;
+    const filterSearch = document.querySelector('input[name="filter_search"]').value;
+    
+    // Build URL with query parameters
+    let url = 'bulk_send.hnt?';
+    const params = [];
+    
+    if (filterName) params.push('filter_name=' + encodeURIComponent(filterName));
+    if (filterMtype) params.push('filter_mtype=' + encodeURIComponent(filterMtype));
+    if (filterSearch) params.push('filter_search=' + encodeURIComponent(filterSearch));
+    
+    url += params.join('&');
+    
+    // Redirect to URL with filters
+    window.location.href = url;
+});
+
+// Character count
+document.getElementById('messageText').addEventListener('input', function() {
+    const text = this.value;
+    document.getElementById('charCount').textContent = text.length;
+    
+    // Update preview with example name
+    let preview = text.replace(/{name}/g, 'مثال للاسم').replace(/{الاسم}/g, 'مثال للاسم');
+    document.getElementById('previewText').textContent = preview || 'اكتب رسالتك لمعاينتها هنا...';
+});
+
+// Template selection
+<?php if (!empty($templates)): ?>
+document.getElementById('templateSelect').addEventListener('change', function() {
+    if (this.value) {
+        document.getElementById('messageText').value = this.value;
+        document.getElementById('messageText').dispatchEvent(new Event('input'));
+    }
+});
+<?php endif; ?>
+
+// Select all contacts
+document.getElementById('selectAll').addEventListener('change', function() {
+    const checkboxes = document.querySelectorAll('.contact-checkbox');
+    checkboxes.forEach(cb => cb.checked = this.checked);
+    updateSelectedCount();
+});
+
+// Update selected count
+function updateSelectedCount() {
+    const checked = document.querySelectorAll('.contact-checkbox:checked').length;
+    document.getElementById('selectedCount').textContent = checked + ' محدد';
+}
+
+document.querySelectorAll('.contact-checkbox').forEach(cb => {
+    cb.addEventListener('change', updateSelectedCount);
+});
+
+// Form validation with confirmation flag
+let isConfirmed = false;
+
+document.getElementById('bulkSendForm').addEventListener('submit', function(e) {
+    e.preventDefault();
+    
+    const selectedContacts = document.querySelectorAll('.contact-checkbox:checked').length;
+    const messageText = document.getElementById('messageText').value.trim();
+    
+    if (selectedContacts === 0) {
+        alert('يرجى اختيار جهة اتصال واحدة على الأقل');
+        return false;
+    }
+    
+    if (messageText === '') {
+        alert('يرجى إدخال نص الرسالة');
+        return false;
+    }
+    
+    // If already confirmed, submit
+    if (isConfirmed) {
+        return true;
+    }
+    
+    // Show confirmation
+    const confirmMsg = 'هل أنت متأكد من إرسال الرسالة إلى ' + selectedContacts + ' جهة اتصال؟';
+    
+    if (typeof confirm === 'function') {
+        // Use custom confirm if available
+        confirm(confirmMsg, 'تأكيد الإرسال', function() {
+            // On confirm
+            isConfirmed = true;
+            document.getElementById('submitBtn').disabled = true;
+            document.getElementById('submitBtn').innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري الإرسال...';
+            document.getElementById('bulkSendForm').submit();
+        });
+    } else {
+        // Fallback to native confirm
+        if (window.confirm(confirmMsg)) {
+            isConfirmed = true;
+            document.getElementById('submitBtn').disabled = true;
+            document.getElementById('submitBtn').innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري الإرسال...';
+            this.submit();
+        }
+    }
+    
+    return false;
+});
+
+// Initialize selected count
+updateSelectedCount();
+</script>
+
+<?php
+include_once "../../footer.hnt";
+?>

@@ -1,0 +1,347 @@
+<?php
+$pageTitle = 'queue';
+$sc_title =  'queue';
+$sc_id = "81";
+include_once "../../nocash.hnt";
+$canscroll = 0;
+if (isset($edit3kod) && $edit3kod) {
+    $canscroll = 0;
+}
+$showdhmltazkeer = 0;
+include_once "../../header.hnt";
+
+require_once('../include/whatsapp_init.hnt');
+wa_csrf_protect_page();
+
+$message = '';
+$messageType = '';
+
+// Handle actions
+if ($_SERVER['REQUEST_METHOD'] == 'POST') {
+    $action = isset($_POST['action']) ? $_POST['action'] : '';
+    $id = isset($_POST['id']) ? intval($_POST['id']) : 0;
+
+    switch ($action) {
+        case 'cancel':
+            $stmt = $db->prepare("UPDATE whatsapp_queue SET status = 'cancelled' WHERE id = ?");
+            $stmt->bind_param("i", $id);
+            if ($stmt->execute()) {
+                $message = 'تم إلغاء الرسالة بنجاح';
+                $messageType = 'success';
+                wa_log_activity('send', 'إلغاء رسالة رقم: ' . $id);
+            }
+            break;
+
+        case 'retry':
+            $stmt = $db->prepare("UPDATE whatsapp_queue SET status = 'pending', retry_count = 0 WHERE id = ?");
+            $stmt->bind_param("i", $id);
+            if ($stmt->execute()) {
+                $message = 'تم إعادة الرسالة لقائمة الانتظار';
+                $messageType = 'success';
+                wa_log_activity('send', 'إعادة محاولة رسالة رقم: ' . $id);
+            }
+            break;
+
+        case 'send_now':
+            $queueMessage = wa_get_queue_message($id);
+            if ($queueMessage && in_array($queueMessage['status'], array('sent', 'sending'), true)) {
+                $message = 'هذه الرسالة أُرسلت أو قيد الإرسال';
+                $messageType = 'warning';
+            } elseif ($queueMessage) {
+                try {
+                    $recipient = $queueMessage['recipient'];
+                    $messageText = $queueMessage['message_text'];
+                    $attachmentPath = $queueMessage['attachment_path'];
+                    $attachmentType = $queueMessage['attachment_type'];
+
+                    // Send this message now (direct methods); the queue methods would add a copy.
+                    if ($attachmentPath && in_array($attachmentType, array('image', 'video', 'audio', 'document'), true)) {
+                        $result = $whatsappAPI->sendFileDirect($recipient, $attachmentPath, $attachmentType == 'audio' ? '' : $messageText);
+                    } else {
+                        $result = $whatsappAPI->sendMessageDirect($recipient, $messageText);
+                    }
+
+                    if ($result['success']) {
+                        wa_update_message_status($id, 'sent');
+                        $message = 'تم إرسال الرسالة بنجاح';
+                        $messageType = 'success';
+                    } elseif (!empty($result['not_ready'])) {
+                        // Leave the message as it is; it goes out once the account is connected.
+                        $message = 'لم يتم الإرسال: ' . $result['error'];
+                        $messageType = 'warning';
+                    } else {
+                        wa_update_message_status($id, 'failed', $result['error']);
+                        $message = 'فشل الإرسال: ' . $result['error'];
+                        $messageType = 'danger';
+                    }
+                } catch (Exception $e) {
+                    wa_update_message_status($id, 'failed', $e->getMessage());
+                    $message = 'حدث خطأ: ' . $e->getMessage();
+                    $messageType = 'danger';
+                }
+            }
+            break;
+
+        case 'delete':
+            $stmt = $db->prepare("DELETE FROM whatsapp_queue WHERE id = ?");
+            $stmt->bind_param("i", $id);
+            if ($stmt->execute()) {
+                $message = 'تم حذف الرسالة';
+                $messageType = 'success';
+            }
+            break;
+    }
+}
+
+// Get filter parameters
+$status = isset($_GET['status']) ? $_GET['status'] : 'all';
+$searchQuery = isset($_GET['search']) ? trim($_GET['search']) : '';
+$page = isset($_GET['page']) ? intval($_GET['page']) : 1;
+$perPage = 20;
+$offset = ($page - 1) * $perPage;
+
+// Build query
+$where = array("1=1");
+$params = array();
+$types = "";
+
+if ($status != 'all') {
+    $where[] = "status = ?";
+    $params[] = $status;
+    $types .= "s";
+}
+
+if ($searchQuery) {
+    $where[] = "(recipient LIKE ? OR recipient_name LIKE ? OR message_text LIKE ?)";
+    $search = "%$searchQuery%";
+    $params[] = $search;
+    $params[] = $search;
+    $params[] = $search;
+    $types .= "sss";
+}
+
+$whereClause = implode(" AND ", $where);
+
+// Get total count
+$countSql = "SELECT COUNT(*) as total FROM whatsapp_queue WHERE $whereClause";
+$stmt = $db->prepare($countSql);
+if (!empty($params)) {
+    $stmt->bind_param($types, ...$params);
+}
+$stmt->execute();
+$totalCount = $stmt->get_result()->fetch_assoc()['total'];
+$totalPages = ceil($totalCount / $perPage);
+
+// Get messages
+$sql = "SELECT * FROM whatsapp_queue WHERE $whereClause ORDER BY created_at DESC LIMIT ? OFFSET ?";
+$stmt = $db->prepare($sql);
+$allParams = array_merge($params, array($perPage, $offset));
+$allTypes = $types . "ii";
+if (!empty($allParams)) {
+    $stmt->bind_param($allTypes, ...$allParams);
+}
+$stmt->execute();
+$result = $stmt->get_result();
+
+$messages = array();
+while ($row = $result->fetch_assoc()) {
+    $messages[] = $row;
+
+}
+
+$pageTitle = 'قائمة الانتظار';
+?>
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+
+
+
+<body>
+    <div class="container-fluid mt-4">
+        <div class="row mb-4">
+            <div class="col">
+                <h2><i class="bi bi-clock-history"></i> <?php echo $pageTitle; ?></h2>
+                <nav aria-label="breadcrumb">
+                    <ol class="breadcrumb">
+                        <li class="breadcrumb-item"><a href="index.hnt">الرئيسية</a></li>
+                        <li class="breadcrumb-item active"><?php echo $pageTitle; ?></li>
+                    </ol>
+                </nav>
+            </div>
+        </div>
+
+        <?php if ($message): ?>
+            <div class="alert alert-<?php echo $messageType; ?> alert-dismissible fade show" role="alert">
+                <?php echo $message; ?>
+                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+            </div>
+        <?php endif; ?>
+
+        <!-- Filters -->
+        <div class="card mb-4">
+            <div class="card-body">
+                <form method="get" class="row g-3">
+                    <div class="col-md-4">
+                        <label class="form-label">الحالة</label>
+                        <select name="status" class="form-select">
+                            <option value="all" <?php echo $status == 'all' ? 'selected' : ''; ?>>الكل</option>
+                            <option value="pending" <?php echo $status == 'pending' ? 'selected' : ''; ?>>قيد الانتظار</option>
+                            <option value="sending" <?php echo $status == 'sending' ? 'selected' : ''; ?>>جاري الإرسال</option>
+                            <option value="sent" <?php echo $status == 'sent' ? 'selected' : ''; ?>>تم الإرسال</option>
+                            <option value="failed" <?php echo $status == 'failed' ? 'selected' : ''; ?>>فشل</option>
+                            <option value="cancelled" <?php echo $status == 'cancelled' ? 'selected' : ''; ?>>ملغي</option>
+                        </select>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">بحث</label>
+                        <input type="text" name="search" class="form-control" placeholder="رقم الهاتف، الاسم أو الرسالة..."
+                            value="<?php echo htmlspecialchars($searchQuery); ?>">
+                    </div>
+                    <div class="col-md-2 d-flex align-items-end">
+                        <button type="submit" class="btn btn-primary w-100">
+                            <i class="bi bi-search"></i> بحث
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <!-- Messages Table -->
+        <div class="card">
+            <div class="card-header">
+                <i class="bi bi-list-ul"></i> الرسائل (<?php echo number_format($totalCount); ?>)
+            </div>
+            <div class="card-body">
+                <?php if (empty($messages)): ?>
+                    <div class="alert alert-info text-center">
+                        <i class="bi bi-info-circle"></i> لا توجد رسائل
+                    </div>
+                <?php else: ?>
+                    <div class="col_12">
+
+                        <table width=100% id="myTable" cellspacing=0 cellpadding=0 border="0" class=' tablefont16 striped tight '>
+                            <thead>
+
+                                <tr>
+                                    <th width="50">#</th>
+                                    <th width="150">المستلم</th>
+                                    <th>الرسالة</th>
+                                    <th width="120">إنشاء</th>
+                                    <th width="120">إرسال</th>
+                                    <th width="100">الحالة</th>
+                                    <th width="80">المحاولات</th>
+                                    <th width="200">الإجراءات</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($messages as $msg): ?>
+                                    <tr>
+                                        <td><?php echo $msg['id']; ?></td>
+                                        <td>
+                                            <strong><?php echo $msg['recipient_name'] ? htmlspecialchars($msg['recipient_name']) : '-'; ?></strong><br>
+                                            <small class="text-muted"><?php echo wa_format_phone_display($msg['recipient']); ?></small>
+                                        </td>
+                                        <td>
+                                            <div class="mb-1">
+                                                <?php echo nl2br(htmlspecialchars($msg['message_text'])); ?>
+                                            </div>
+                                            <?php if ($msg['attachment_type']): ?>
+                                                <span class="badge bg-secondary">
+                                                    <i class="bi bi-paperclip"></i> <?php echo $msg['attachment_type']; ?>
+                                                </span>
+                                            <?php endif; ?>
+                                            <?php if ($msg['scheduled_time']): ?>
+                                                <span class="badge bg-info">
+                                                    <i class="bi bi-clock"></i> <?php echo wa_format_datetime($msg['scheduled_time']); ?>
+                                                </span>
+                                            <?php endif; ?>
+                                            <?php if ($msg['error_message']): ?>
+                                                <div class="text-danger small mt-1">
+                                                    <i class="bi bi-exclamation-triangle"></i> <?php echo htmlspecialchars($msg['error_message']); ?>
+                                                </div>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td>
+                                            <?php echo wa_format_datetime($msg['created_at']); ?>
+                                        </td>
+                                        <td><?php echo wa_format_datetime($msg['sent_at']); ?>
+                                        </td>
+                                        <td>
+                                            <span class="badge bg-<?php echo wa_get_status_color($msg['status']); ?>">
+                                                <?php echo wa_get_status_label($msg['status']); ?>
+                                            </span>
+                                        </td>
+                                        <td class="text-center">
+                                            <?php echo $msg['retry_count']; ?> / <?php echo $msg['max_retries']; ?>
+                                        </td>
+                                        <td>
+                                            <div class="btn-group btn-group-sm" role="group">
+
+                                                    <form method="post" style="display: inline;">
+                                                        <input type="hidden" name="action" value="send_now">
+                                                        <input type="hidden" name="id" value="<?php echo $msg['id']; ?>">
+                                                        <button type="submit" class="btn btn-success" title="إرسال الآن"
+                                                            onclick="return confirm('إرسال الآن؟')">
+                                                            <i class="bi bi-send"></i>
+                                                        </button>
+                                                    </form>
+
+                                                    <form method="post" style="display: inline;">
+                                                        <input type="hidden" name="action" value="cancel">
+                                                        <input type="hidden" name="id" value="<?php echo $msg['id']; ?>">
+                                                        <button type="submit" class="btn btn-warning" title="إلغاء"
+                                                            onclick="return confirm('إلغاء الرسالة؟')">
+                                                            <i class="bi bi-x-circle"></i>
+                                                        </button>
+                                                    </form>
+
+
+
+                                                    <form method="post" style="display: inline;">
+                                                        <input type="hidden" name="action" value="retry">
+                                                        <input type="hidden" name="id" value="<?php echo $msg['id']; ?>">
+                                                        <button type="submit" class="btn btn-primary" title="إعادة المحاولة">
+                                                            <i class="bi bi-arrow-repeat"></i>
+                                                        </button>
+                                                    </form>
+
+
+                                                <form method="post" style="display: inline;">
+                                                    <input type="hidden" name="action" value="delete">
+                                                    <input type="hidden" name="id" value="<?php echo $msg['id']; ?>">
+                                                    <button type="submit" class="btn btn-danger" title="حذف"
+                                                        onclick="return confirm('حذف الرسالة؟')">
+                                                        <i class="bi bi-trash"></i>
+                                                    </button>
+                                                </form>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <!-- Pagination -->
+                    <?php if ($totalPages > 1): ?>
+                        <nav>
+                            <ul class="pagination justify-content-center">
+                                <?php for ($i = 1; $i <= $totalPages; $i++): ?>
+                                    <li class="page-item <?php echo $i == $page ? 'active' : ''; ?>">
+                                        <a class="page-link" href="?page=<?php echo $i; ?>&status=<?php echo $status; ?>&search=<?php echo urlencode($searchQuery); ?>">
+                                            <?php echo $i; ?>
+                                        </a>
+                                    </li>
+                                <?php endfor; ?>
+                            </ul>
+                        </nav>
+                    <?php endif; ?>
+                <?php endif; ?>
+            </div>
+        </div>
+    </div>
+
+
+</body>
+
+</html>

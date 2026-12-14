@@ -12,6 +12,7 @@ $showdhmltazkeer = 0;
 include_once "../../header.hnt";
 
 require_once('../include/whatsapp_init.hnt');
+wa_csrf_protect_page();
 
 $message = '';
 $messageType = '';
@@ -28,7 +29,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
             if ($result['success']) {
                 $qrCode = $result['qr_code'];
                 if (isset($result['qr_link'])) {
-                    $qr_link = file_get_contents($result['qr_link']);
+                    $qr_link = $whatsappAPI->fetchQrImage($result['qr_link']);
                 }
                 $message = 'تم إنشاء رمز QR بنجاح. قم بمسحه من هاتفك';
                 $messageType = 'info';
@@ -127,18 +128,24 @@ $accountConnected = wa_is_account_connected();
 $accountPhone = wa_get_setting('account_phone', '');
 $accountName = wa_get_setting('account_name', '');
 
-// Try to get fresh user info if connected
-if ($accountConnected) {
-    $result = $whatsappAPI->getUserInfo();
-    if ($result['success'] && isset($result['data'])) {
-        $userInfo = $result['data'];
-        $accountPhone = isset($userInfo['phone']) ? str_replace('@s.whatsapp.net', '', $userInfo['phone']) : $accountPhone;
-        $accountName = isset($userInfo['name']) ? $userInfo['name'] : $accountName;
-    } else {
-        // If can't get user info, account is not really connected
-        $accountConnected = false;
-        wa_update_setting('account_connected', '0');
+// Read the account state from the service; the saved flag follows it.
+$deviceStatus = $whatsappAPI->getDeviceStatus();
+if ($deviceStatus['success']) {
+    $accountConnected = $deviceStatus['is_logged_in'];
+    wa_update_setting('account_connected', $accountConnected ? '1' : '0');
+    if ($accountConnected) {
+        if ($deviceStatus['phone'] !== '') {
+            $accountPhone = $deviceStatus['phone'];
+            wa_update_setting('account_phone', $accountPhone);
+        }
+        if ($deviceStatus['name'] !== '') {
+            $accountName = $deviceStatus['name'];
+            wa_update_setting('account_name', $accountName);
+        }
     }
+} else {
+    // Service unreachable: the account cannot send now.
+    $accountConnected = false;
 }
 
 $pageTitle = 'إدارة الحساب';
@@ -300,7 +307,7 @@ $pageTitle = 'إدارة الحساب';
 
                         <?php if ($pairingCode): ?>
                             <div class="pairing-code" style="font-size: 2rem; font-weight: bold; color: #25d366; letter-spacing: 5px; text-align: center; padding: 20px; background: #f8f9fa; border-radius: 10px; margin: 20px 0;">
-                                <?php echo $pairingCode; ?>
+                                <?php echo htmlspecialchars((string)($pairingCode), ENT_QUOTES, 'UTF-8'); ?>
                             </div>
                             <div class="alert alert-success">
                                 <i class="fas fa-check-circle"></i> أدخل هذا الرمز في هاتفك الآن

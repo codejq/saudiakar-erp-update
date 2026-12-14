@@ -1,0 +1,59 @@
+<?php
+/**
+ * WhatsApp service update endpoint (used by the update card on index.hnt).
+ *
+ * POST action=check   compare the installed service version with GitHub
+ * POST action=update  download, verify, replace and restart (see service_update_lib.hnt)
+ *
+ * System administrators only (userfor 4), with the CSRF token from index.hnt.
+ */
+
+require_once __DIR__ . '/proxy_guard.hnt';
+require_once __DIR__ . '/../include/whatsapp_init.hnt';
+require_once __DIR__ . '/service_update_lib.hnt';
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    wa_proxy_deny(405, 'طلب غير مسموح');
+}
+
+if ((string)($_SESSION['userforv'] ?? '') !== '4') {
+    wa_proxy_deny(403, 'تحديث خدمة واتساب متاح لمدير النظام فقط');
+}
+
+$token = isset($_POST['csrf']) ? (string)$_POST['csrf'] : '';
+if (empty($_SESSION['wa_update_csrf']) || !hash_equals((string)$_SESSION['wa_update_csrf'], $token)) {
+    wa_proxy_deny(403, 'انتهت صلاحية الصفحة، أعد تحميلها ثم حاول مرة أخرى');
+}
+
+$action = isset($_POST['action']) ? (string)$_POST['action'] : '';
+$updater = new WaServiceUpdater($whatsappAPI);
+
+try {
+    switch ($action) {
+        case 'check':
+            $check = $updater->check();
+            echo json_encode(array('success' => true) + $check, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            break;
+
+        case 'update':
+            $result = $updater->update();
+            wa_log_activity('install', $result['success']
+                ? $result['message']
+                : 'فشل تحديث خدمة واتساب: ' . $result['message'], intval($_SESSION['useridv']));
+            if (!$result['success']) {
+                error_log('WhatsApp service update failed: ' . implode(' | ', $result['log']));
+            }
+            echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            break;
+
+        default:
+            wa_proxy_deny(400, 'إجراء غير صحيح');
+    }
+} catch (Exception $e) {
+    error_log('WhatsApp service update: ' . $e->getMessage());
+    http_response_code(502);
+    echo json_encode(array('success' => false, 'message' => $e->getMessage()), JSON_UNESCAPED_UNICODE);
+}

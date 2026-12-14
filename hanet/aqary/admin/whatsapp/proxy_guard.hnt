@@ -1,0 +1,53 @@
+<?php
+/**
+ * Access check for the browser proxies (api_proxy.php, ws_proxy.php).
+ *
+ * The WhatsApp service listens on 127.0.0.1:8010 only, so these proxies are the
+ * only way a browser reaches it. They can send messages and log the account out,
+ * so they require a signed-in user with access to the WhatsApp screen, and refuse
+ * requests started by another website.
+ *
+ * Screen key "whatsapp" falls back to legacy screen 81, which the WhatsApp pages use.
+ */
+
+if (session_status() === PHP_SESSION_NONE) {
+    ini_set('session.gc_maxlifetime', 15552000);
+    session_set_cookie_params(15552000);
+    session_start();
+}
+
+require_once __DIR__ . '/../../connectdb.hnt';
+require_once __DIR__ . '/../../lib/screen_permissions.hnt';
+
+function wa_proxy_deny($httpCode, $message)
+{
+    http_response_code($httpCode);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode(array('success' => false, 'error' => $message), JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if (empty($_SESSION['useridv'])) {
+    wa_proxy_deny(401, 'الرجاء تسجيل الدخول');
+}
+
+if (!aqaryScreenCan($link, 'whatsapp', 'sees')) {
+    wa_proxy_deny(403, 'ليس لديك صلاحية الوصول إلى واتساب');
+}
+
+// Browsers send Origin on cross-site requests; only this site may use the proxy.
+$waOrigin = isset($_SERVER['HTTP_ORIGIN']) ? (string)$_SERVER['HTTP_ORIGIN'] : '';
+if ($waOrigin !== '') {
+    $waOriginHost = (string)parse_url($waOrigin, PHP_URL_HOST);
+    $waOriginPort = parse_url($waOrigin, PHP_URL_PORT);
+    if ($waOriginPort) {
+        $waOriginHost .= ':' . $waOriginPort;
+    }
+    if (strcasecmp($waOriginHost, isset($_SERVER['HTTP_HOST']) ? (string)$_SERVER['HTTP_HOST'] : '') !== 0) {
+        wa_proxy_deny(403, 'طلب غير مسموح');
+    }
+}
+
+// Release the session lock so a long request (status stream) does not block other pages.
+session_write_close();

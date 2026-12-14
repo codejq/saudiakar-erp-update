@@ -19,6 +19,16 @@ $notes = $_REQUEST['notes'] ?? '';
 $hnt_dll = $hnt_dll ?? 0;
 $hnt_supper_dll = $_REQUEST['hnt_supper_dll'] ?? 0;
 
+// Forms on this page are sent with fetch (ajax_submit=1), like editmostager.hnt,
+// so going Back never asks to resend a POST. The same code below does the
+// save; the page HTML is buffered and replaced with a JSON result.
+$editAksatAjax = (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST')
+	&& isset($_POST['ajax_submit']) && $_POST['ajax_submit'] === '1';
+if ($editAksatAjax) {
+	$editAksatAjaxObLevel = ob_get_level();
+	ob_start();
+}
+
 $_SERVER['HTTP_REFERER'] = "egarstatus.hnt";
 $canscroll = 1;
 if ($report == 1) {
@@ -568,6 +578,23 @@ egar_id = '" . $row['rakam3akdid'] . "',
 ,iscomplete=0
  where  kastid='" . $deletekastidx . "' ";
 		mysql_query($sql, $link);
+	}
+
+	if ($editAksatAjax) {
+		while (ob_get_level() > $editAksatAjaxObLevel) {
+			ob_end_clean();
+		}
+		$editAksatAjaxErrors = array_values($dateValidationErrors);
+		if ($calendarRepairError !== '') {
+			$editAksatAjaxErrors[] = $calendarRepairError;
+		}
+		header('Content-Type: application/json; charset=utf-8');
+		echo json_encode(array(
+			'success' => empty($editAksatAjaxErrors),
+			'message' => $calendarRepairMessage !== '' ? $calendarRepairMessage : 'تم حفظ التعديلات بنجاح',
+			'errors' => $editAksatAjaxErrors,
+		), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+		exit;
 	}
 
 
@@ -1815,3 +1842,92 @@ style='border:none' size=3 type=text name=iscomplete[" . $rowa['kastid'] . "] va
     </form>
 
 </div>
+
+<script>
+// Send this page's POST forms with fetch (same pattern as editmostager_scripts.js)
+// so the browser never keeps a POST page in history: Back no longer shows
+// "Confirm Form Resubmission". The server runs the same save code.
+(function () {
+    // Delete/restore links open this page with deletekastid/deletekastidx in the
+    // address. Remove them so reload or Back does not repeat the action.
+    try {
+        var currentUrl = new URL(window.location.href);
+        if (currentUrl.searchParams.has('deletekastid') || currentUrl.searchParams.has('deletekastidx')) {
+            currentUrl.searchParams.delete('deletekastid');
+            currentUrl.searchParams.delete('deletekastidx');
+            history.replaceState(null, '', currentUrl.pathname + currentUrl.search + currentUrl.hash);
+        }
+    } catch (e) {}
+
+    function escapeText(value) {
+        return String(value).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+
+    function showResult(success, title, message, reload) {
+        if (typeof showResultModal === 'function') {
+            showResultModal(success, title, message, reload);
+        } else {
+            alert(message.replace(/<[^>]*>/g, ' '));
+            if (reload) { window.location.reload(); }
+        }
+    }
+
+    function sendForm(form) {
+        if (form.dataset.sending === '1') { return; }
+        form.dataset.sending = '1';
+        var buttons = form.querySelectorAll('button[type="submit"], input[type="submit"]');
+        buttons.forEach(function (b) { b.disabled = true; });
+
+        var formData = new FormData(form);
+        formData.append('ajax_submit', '1');
+
+        fetch(form.getAttribute('action') || window.location.href, {
+            method: 'POST',
+            body: formData,
+            credentials: 'same-origin'
+        })
+            .then(function (response) { return response.text(); })
+            .then(function (text) {
+                var data;
+                try { data = JSON.parse(text); } catch (e) { data = null; }
+                if (!data) {
+                    showResult(false, 'تعذر الحفظ', 'تعذر حفظ التعديلات. قد تكون الجلسة انتهت أو لا توجد صلاحية، حدّث الصفحة وحاول مرة أخرى.', false);
+                    return;
+                }
+                if (data.success) {
+                    showResult(true, 'تم الحفظ', escapeText(data.message || 'تم حفظ التعديلات بنجاح'), true);
+                    return;
+                }
+                var errors = Array.isArray(data.errors) ? data.errors : [];
+                var html = '<strong>تعذر حفظ بعض البيانات:</strong>';
+                if (errors.length) {
+                    html += '<ul class="mb-0 mt-2">' + errors.map(function (err) {
+                        return '<li>' + escapeText(err) + '</li>';
+                    }).join('') + '</ul>';
+                }
+                showResult(false, 'تعذر الحفظ', html, false);
+            })
+            .catch(function () {
+                showResult(false, 'تعذر الحفظ', 'حدث خطأ في الاتصال بالخادم', false);
+            })
+            .then(function () {
+                form.dataset.sending = '';
+                buttons.forEach(function (b) { b.disabled = false; });
+            });
+    }
+
+    document.querySelectorAll('form').forEach(function (form) {
+        if ((form.getAttribute('method') || '').toLowerCase() !== 'post') { return; }
+        if ((form.getAttribute('action') || '').indexOf('editaksat.hnt') !== 0) { return; }
+        form.addEventListener('submit', function (event) {
+            event.preventDefault();
+            sendForm(form);
+        });
+        // The shared confirm() continues with form.submit(), which skips submit
+        // listeners; send those through fetch as well.
+        form.submit = function () { sendForm(form); };
+    });
+})();
+</script>

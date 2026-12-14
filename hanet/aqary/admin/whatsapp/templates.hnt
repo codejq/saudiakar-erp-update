@@ -1,0 +1,408 @@
+<?php
+// Page title already set above
+$sc_title = 'قوالب الرسائل';
+$sc_id = "82";
+include_once "../../nocash.hnt";
+
+$canscroll = 0;
+$showdhmltazkeer = 0;
+include_once "../../header.hnt";
+
+require_once('../include/whatsapp_init.hnt');
+wa_csrf_protect_page();
+
+$message = '';
+$messageType = '';
+
+// Handle form submissions
+if ($_SERVER['REQUEST_METHOD'] == 'POST') {
+    $action = isset($_POST['action']) ? $_POST['action'] : '';
+
+    switch ($action) {
+        case 'add':
+            $name = isset($_POST['template_name']) ? trim($_POST['template_name']) : '';
+            $content = isset($_POST['template_content']) ? trim($_POST['template_content']) : '';
+            $type = isset($_POST['template_type']) ? $_POST['template_type'] : 'text';
+            $description = isset($_POST['description']) ? trim($_POST['description']) : '';
+            $variables = isset($_POST['variables']) ? trim($_POST['variables']) : '';
+
+            if (empty($name) || empty($content)) {
+                $message = 'يرجى ملء جميع الحقول المطلوبة';
+                $messageType = 'danger';
+            } else {
+                $stmt = $db->prepare("INSERT INTO whatsapp_templates (template_name, template_content, template_type, description, variables, created_by) VALUES (?, ?, ?, ?, ?, ?)");
+                $userId = intval($_SESSION['useridv'] ?? 0);
+                $stmt->bind_param("sssssi", $name, $content, $type, $description, $variables, $userId);
+
+                if ($stmt->execute()) {
+                    $message = 'تم إضافة القالب بنجاح';
+                    $messageType = 'success';
+                    wa_log_activity('update', 'إضافة قالب رسالة: ' . $name);
+                } else {
+                    $message = 'فشل إضافة القالب - القالب موجود مسبقاً';
+                    $messageType = 'danger';
+                }
+            }
+            break;
+
+        case 'edit':
+            $id = isset($_POST['id']) ? intval($_POST['id']) : 0;
+            $name = isset($_POST['template_name']) ? trim($_POST['template_name']) : '';
+            $content = isset($_POST['template_content']) ? trim($_POST['template_content']) : '';
+            $type = isset($_POST['template_type']) ? $_POST['template_type'] : 'text';
+            $description = isset($_POST['description']) ? trim($_POST['description']) : '';
+            $variables = isset($_POST['variables']) ? trim($_POST['variables']) : '';
+
+            if (empty($name) || empty($content)) {
+                $message = 'يرجى ملء جميع الحقول المطلوبة';
+                $messageType = 'danger';
+            } else {
+                $stmt = $db->prepare("UPDATE whatsapp_templates SET template_name = ?, template_content = ?, template_type = ?, description = ?, variables = ? WHERE id = ?");
+                $stmt->bind_param("sssssi", $name, $content, $type, $description, $variables, $id);
+
+                if ($stmt->execute()) {
+                    $message = 'تم تحديث القالب بنجاح';
+                    $messageType = 'success';
+                    wa_log_activity('update', 'تحديث قالب رسالة: ' . $name);
+                } else {
+                    $message = 'فشل تحديث القالب';
+                    $messageType = 'danger';
+                }
+            }
+            break;
+
+        case 'delete':
+            $id = isset($_POST['id']) ? intval($_POST['id']) : 0;
+            $stmt = $db->prepare("DELETE FROM whatsapp_templates WHERE id = ?");
+            $stmt->bind_param("i", $id);
+
+            if ($stmt->execute()) {
+                $message = 'تم حذف القالب بنجاح';
+                $messageType = 'success';
+                wa_log_activity('delete', 'حذف قالب رسالة رقم: ' . $id);
+            } else {
+                $message = 'فشل حذف القالب';
+                $messageType = 'danger';
+            }
+            break;
+
+        case 'toggle_status':
+            $id = isset($_POST['id']) ? intval($_POST['id']) : 0;
+            $stmt = $db->prepare("UPDATE whatsapp_templates SET is_active = NOT is_active WHERE id = ?");
+            $stmt->bind_param("i", $id);
+
+            if ($stmt->execute()) {
+                $message = 'تم تحديث حالة القالب';
+                $messageType = 'success';
+            }
+            break;
+    }
+}
+
+// Get all templates
+$templates = wa_get_templates(false);
+
+// Page title already set in header
+?>
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><?php echo $pageTitle; ?></title>
+
+    <style>
+        .template-card {
+            transition: transform 0.2s;
+        }
+        .template-card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 4px 8px rgba(0,0,0,0.2);
+        }
+        .variable-badge {
+            background: #e3f2fd;
+            color: #1976d2;
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-size: 0.85rem;
+        }
+    </style>
+</head>
+<body>
+    <div class="container-fluid mt-4">
+        <div class="row mb-4">
+            <div class="col">
+                <h2><i class="bi bi-file-text-fill"></i> <?php echo $pageTitle; ?></h2>
+                <nav aria-label="breadcrumb">
+                    <ol class="breadcrumb">
+                        <li class="breadcrumb-item"><a href="index.hnt">الرئيسية</a></li>
+                        <li class="breadcrumb-item active"><?php echo $pageTitle; ?></li>
+                    </ol>
+                </nav>
+            </div>
+            <div class="col-auto">
+                <button type="button" class="btn btn-success" data-bs-toggle="modal" data-bs-target="#addTemplateModal">
+                    <i class="bi bi-plus-circle"></i> إضافة قالب جديد
+                </button>
+            </div>
+        </div>
+
+        <?php if ($message): ?>
+        <div class="alert alert-<?php echo $messageType; ?> alert-dismissible fade show" role="alert">
+            <?php echo $message; ?>
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+        <?php endif; ?>
+
+        <!-- Templates Grid -->
+        <?php if (empty($templates)): ?>
+            <div class="alert alert-info text-center">
+                <i class="bi bi-info-circle"></i> لا توجد قوالب حتى الآن. ابدأ بإنشاء قالب جديد!
+            </div>
+        <?php else: ?>
+            <div class="row">
+                <?php foreach ($templates as $template): ?>
+                <div class="col-md-6 col-lg-4 mb-4">
+                    <div class="card template-card h-100 <?php echo $template['is_active'] ? '' : 'border-secondary'; ?>">
+                        <div class="card-header <?php echo $template['is_active'] ? 'bg-primary text-white' : 'bg-secondary text-white'; ?>">
+                            <div class="d-flex justify-content-between align-items-center">
+                                <strong><i class="bi bi-file-text"></i> <?php echo htmlspecialchars($template['template_name']); ?></strong>
+                                <span class="badge bg-light text-dark"><?php echo $template['template_type']; ?></span>
+                            </div>
+                        </div>
+                        <div class="card-body">
+                            <p class="card-text"><?php echo nl2br(htmlspecialchars(mb_substr($template['template_content'], 0, 150))); ?><?php echo mb_strlen($template['template_content']) > 150 ? '...' : ''; ?></p>
+
+                            <?php if ($template['description']): ?>
+                            <p class="text-muted"><small><i class="bi bi-info-circle"></i> <?php echo htmlspecialchars($template['description']); ?></small></p>
+                            <?php endif; ?>
+
+                            <?php if ($template['variables']): ?>
+                            <div class="mb-2">
+                                <small class="text-muted">المتغيرات:</small><br>
+                                <?php
+                                $vars = json_decode($template['variables'], true);
+                                if (is_array($vars)) {
+                                    foreach ($vars as $var) {
+                                        echo '<span class="variable-badge me-1">{' . htmlspecialchars($var) . '}</span>';
+                                    }
+                                }
+                                ?>
+                            </div>
+                            <?php endif; ?>
+
+                            <div class="d-flex justify-content-between align-items-center mt-3">
+                                <small class="text-muted">
+                                    <i class="bi bi-graph-up"></i> استخدام: <?php echo $template['usage_count']; ?> مرة
+                                </small>
+                                <div>
+                                    <span class="badge bg-<?php echo $template['is_active'] ? 'success' : 'secondary'; ?>">
+                                        <?php echo $template['is_active'] ? 'نشط' : 'معطل'; ?>
+                                    </span>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="card-footer bg-transparent">
+                            <div class="btn-group w-100">
+                                <button type="button" class="btn btn-sm btn-info" data-bs-toggle="modal"
+                                        data-bs-target="#viewModal<?php echo $template['id']; ?>">
+                                    <i class="bi bi-eye"></i> عرض
+                                </button>
+                                <button type="button" class="btn btn-sm btn-warning" data-bs-toggle="modal"
+                                        data-bs-target="#editModal<?php echo $template['id']; ?>">
+                                    <i class="bi bi-pencil"></i> تعديل
+                                </button>
+                                <form method="post" style="display: inline;" class="flex-grow-1">
+                                    <input type="hidden" name="action" value="toggle_status">
+                                    <input type="hidden" name="id" value="<?php echo $template['id']; ?>">
+                                    <button type="submit" class="btn btn-sm btn-secondary w-100">
+                                        <i class="bi bi-power"></i> <?php echo $template['is_active'] ? 'تعطيل' : 'تفعيل'; ?>
+                                    </button>
+                                </form>
+                                <form method="post" style="display: inline;">
+                                    <input type="hidden" name="action" value="delete">
+                                    <input type="hidden" name="id" value="<?php echo $template['id']; ?>">
+                                    <button type="submit" class="btn btn-sm btn-danger"
+                                            onclick="return confirm('هل تريد حذف هذا القالب؟')">
+                                        <i class="bi bi-trash"></i>
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- View Modal -->
+                <div class="modal fade" id="viewModal<?php echo $template['id']; ?>" tabindex="-1">
+                    <div class="modal-dialog modal-lg">
+                        <div class="modal-content">
+                            <div class="modal-header">
+                                <h5 class="modal-title"><?php echo htmlspecialchars($template['template_name']); ?></h5>
+                                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                            </div>
+                            <div class="modal-body">
+                                <div class="alert alert-light">
+                                    <?php echo nl2br(htmlspecialchars($template['template_content'])); ?>
+                                </div>
+
+                                <?php if ($template['description']): ?>
+                                <p><strong>الوصف:</strong> <?php echo htmlspecialchars($template['description']); ?></p>
+                                <?php endif; ?>
+
+                                <?php if ($template['variables']): ?>
+                                <p><strong>المتغيرات المتاحة:</strong></p>
+                                <div>
+                                    <?php
+                                    $vars = json_decode($template['variables'], true);
+                                    if (is_array($vars)) {
+                                        foreach ($vars as $var) {
+                                            echo '<span class="variable-badge me-1">{' . htmlspecialchars($var) . '}</span>';
+                                        }
+                                    }
+                                    ?>
+                                </div>
+                                <?php endif; ?>
+
+                                <hr>
+                                <p class="text-muted mb-0">
+                                    <small>
+                                        عدد مرات الاستخدام: <?php echo $template['usage_count']; ?><br>
+                                        تاريخ الإنشاء: <?php echo wa_format_datetime($template['created_at']); ?>
+                                    </small>
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Edit Modal -->
+                <div class="modal fade" id="editModal<?php echo $template['id']; ?>" tabindex="-1">
+                    <div class="modal-dialog modal-lg">
+                        <div class="modal-content">
+                            <div class="modal-header">
+                                <h5 class="modal-title">تعديل القالب</h5>
+                                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                            </div>
+                            <form method="post">
+                                <div class="modal-body">
+                                    <input type="hidden" name="action" value="edit">
+                                    <input type="hidden" name="id" value="<?php echo $template['id']; ?>">
+
+                                    <div class="mb-3">
+                                        <label class="form-label">اسم القالب <span class="text-danger">*</span></label>
+                                        <input type="text" name="template_name" class="form-control"
+                                               value="<?php echo htmlspecialchars($template['template_name']); ?>" required>
+                                    </div>
+
+                                    <div class="mb-3">
+                                        <label class="form-label">نوع القالب</label>
+                                        <select name="template_type" class="form-select">
+                                            <option value="text" <?php echo $template['template_type'] == 'text' ? 'selected' : ''; ?>>نصي</option>
+                                            <option value="image" <?php echo $template['template_type'] == 'image' ? 'selected' : ''; ?>>صورة</option>
+                                            <option value="document" <?php echo $template['template_type'] == 'document' ? 'selected' : ''; ?>>مستند</option>
+                                            <option value="video" <?php echo $template['template_type'] == 'video' ? 'selected' : ''; ?>>فيديو</option>
+                                        </select>
+                                    </div>
+
+                                    <div class="mb-3">
+                                        <label class="form-label">محتوى القالب <span class="text-danger">*</span></label>
+                                        <textarea name="template_content" class="form-control" rows="6" required><?php echo htmlspecialchars($template['template_content']); ?></textarea>
+                                        <small class="text-muted">استخدم {variable_name} للمتغيرات الديناميكية</small>
+                                    </div>
+
+                                    <div class="mb-3">
+                                        <label class="form-label">الوصف</label>
+                                        <input type="text" name="description" class="form-control"
+                                               value="<?php echo htmlspecialchars($template['description']); ?>">
+                                    </div>
+
+                                    <div class="mb-3">
+                                        <label class="form-label">المتغيرات (JSON array)</label>
+                                        <input type="text" name="variables" class="form-control"
+                                               value="<?php echo htmlspecialchars($template['variables']); ?>"
+                                               placeholder='["name", "date", "time"]'>
+                                        <small class="text-muted">مثال: ["name", "date"]</small>
+                                    </div>
+                                </div>
+                                <div class="modal-footer">
+                                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">إلغاء</button>
+                                    <button type="submit" class="btn btn-primary">
+                                        <i class="bi bi-save"></i> حفظ التعديلات
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+                <?php endforeach; ?>
+            </div>
+        <?php endif; ?>
+    </div>
+
+    <!-- Add Template Modal -->
+    <div class="modal fade" id="addTemplateModal" tabindex="-1">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">إضافة قالب جديد</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <form method="post">
+                    <div class="modal-body">
+                        <input type="hidden" name="action" value="add">
+
+                        <div class="mb-3">
+                            <label class="form-label">اسم القالب <span class="text-danger">*</span></label>
+                            <input type="text" name="template_name" class="form-control"
+                                   placeholder="مثال: رسالة ترحيب" required>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">نوع القالب</label>
+                            <select name="template_type" class="form-select">
+                                <option value="text" selected>نصي</option>
+                                <option value="image">صورة</option>
+                                <option value="document">مستند</option>
+                                <option value="video">فيديو</option>
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">محتوى القالب <span class="text-danger">*</span></label>
+                            <textarea name="template_content" class="form-control" rows="6"
+                                      placeholder="مرحباً {name}، شكراً لتواصلك معنا..." required></textarea>
+                            <small class="text-muted">استخدم {variable_name} للمتغيرات الديناميكية</small>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">الوصف</label>
+                            <input type="text" name="description" class="form-control"
+                                   placeholder="وصف مختصر للقالب">
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">المتغيرات (JSON array)</label>
+                            <input type="text" name="variables" class="form-control"
+                                   placeholder='["name", "date", "time"]'>
+                            <small class="text-muted">مثال: ["name", "date"]</small>
+                        </div>
+
+                        <div class="alert alert-info">
+                            <strong><i class="bi bi-lightbulb"></i> نصيحة:</strong>
+                            استخدم المتغيرات لجعل القالب ديناميكي، مثل: مرحباً {name}، موعدك في {date}
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">إلغاء</button>
+                        <button type="submit" class="btn btn-success">
+                            <i class="bi bi-plus-circle"></i> إضافة القالب
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+
+</body>
+</html>
