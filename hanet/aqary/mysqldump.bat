@@ -7,7 +7,10 @@ if not exist d:\aqary-backup\sqldump mkdir d:\aqary-backup\sqldump
 if not exist sqldump mkdir sqldump
 
 REM Use wmic for locale-independent date format (returns YYYYMMDDHHMMSS)
-for /f "tokens=2 delims==" %%a in ('wmic OS Get localdatetime /value') do set "dt=%%a"
+set "dt="
+for /f "tokens=2 delims==" %%a in ('wmic OS Get localdatetime /value 2^>nul') do set "dt=%%a"
+REM Newer Windows 11 has no wmic: get the same YYYYMMDDHHMMSS from PowerShell
+if not defined dt for /f %%a in ('powershell -NoProfile -NonInteractive -Command "Get-Date -Format yyyyMMddHHmmss"') do set "dt=%%a"
 set "year=%dt:~0,4%"
 set "month=%dt:~4,2%"
 set "day=%dt:~6,2%"
